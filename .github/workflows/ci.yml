@@ -1,4 +1,4 @@
-name: CI
+name: Site CI
 
 on:
   push:
@@ -6,7 +6,6 @@ on:
   pull_request:
 
 jobs:
-  # 站点构建（Astro + Starlight，dead link 检查由 Astro 内置）+ llms.txt 生成
   site:
     runs-on: ubuntu-latest
     steps:
@@ -17,19 +16,3 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-
-  # 电子书冒烟：保证任何一章合入都没破坏 epub 路径（样式/封面到 M4 再做）
-  # 注意：.mdx 文件不被 pandoc 处理，仅 .md 文件纳入 epub（见 CLAUDE.md 电子书策略）
-  ebook:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y pandoc
-      - run: bash scripts/build-ebook.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: epub
-          path: dist/*.epub
-
-  # TODO(M1+): code/ 出现后加 job —— tsc --noEmit + node --test
-  # TODO(M4, ch16): 干净容器 npm i -g 后三分钟跑通 demo 的冒烟测试

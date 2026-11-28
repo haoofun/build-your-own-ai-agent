@@ -1,5 +1,5 @@
 ---
-import { PARTS, SLUG_TO_N, N_TO_SLUG, chapterStatus, STATUS_META } from '../data/chapters'
+import { PARTS, SLUG_TO_N, N_TO_SLUG, CHAPTER_STATUSES, chapterStatus, STATUS_META } from '../data/chapters'
 
 interface Props {
   activeSlug?: string
@@ -19,7 +19,7 @@ const activeN = activeSlug ? SLUG_TO_N[activeSlug] : undefined
   </a>
 
   <div class="sidebar-legend" aria-label="章节状态图例">
-    {(['published', 'writing', 'planned'] as const).map((status) => (
+    {CHAPTER_STATUSES.map((status) => (
       <span class="sidebar-legend-item">
         <span class={`sidebar-status s-${status}`} aria-hidden="true"></span>
         {STATUS_META[status].label}
@@ -28,7 +28,6 @@ const activeN = activeSlug ? SLUG_TO_N[activeSlug] : undefined
   </div>
 
   {PARTS.map((group) => {
-    const slug = group.chapters[0] && N_TO_SLUG[group.chapters[0].n]
     return (
       <div class="sidebar-group">
         <div class="sidebar-group-label">{group.part} · {group.title}</div>

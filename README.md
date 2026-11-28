@@ -1,41 +1,38 @@
-# Build Your Own AI Agent —— 从零复刻一个 Claude Code
+# Build Your Own AI Agent
 
-> 用 TypeScript 从零手写一个能改代码、跑命令、自我迭代的编码 agent——不用任何 agent 框架，每章结束都有可运行的成果。
->
-> **状态**：写作前期（spike 周）。章节将逐章发布于 [build-your-own-ai-agent.com](https://build-your-own-ai-agent.com)。
-> 本 README 为临时版，正式版随正文 1.0 重写。当前章级目录是暂定展开，Part 目标见 `OUTLINE.md`。
+用 TypeScript 从零写一个编码 agent。它能读写文件、执行命令、根据结果继续行动，全程不用 agent 框架。
 
-## 仓库结构
+[开始阅读](https://build-your-own-ai-agent.com/00-intro) · [课程大纲](https://build-your-own-ai-agent.com/outline)
 
-```
-src/content/docs/  章节 markdown（唯一内容源 → 网站 / 电子书 / llms.txt）
-code/              参考实现，按已冻结 checkpoint 打 chapter-* tag（M1 起）
-astro.config.ts    网站配置（Astro + React）
-scripts/           电子书构建（pandoc）
-WRITING.md         写作规范（pandoc 兼容约定）
-OUTLINE.md         Part 目标与暂定章节展开
-```
+第 00–05 章从一次 HTTP 请求写到 SDK 版 agent loop。第 06–23 章是实现笔记，依次介绍权限、取消、上下文管理、会话恢复、Todo、只读子 agent、Skills、MCP 和评测。
 
-## 本地开发
+## 运行参考实现
+
+需要 Node.js 22 或更高版本，支持 macOS 和 Linux。在仓库根目录运行：
 
 ```bash
-npm install
-npm run dev       # 本地预览 http://localhost:4321
-npm run build     # 构建（含 dead link 检查 + llms.txt 生成）
-npm run ebook     # 电子书冒烟构建（需 pandoc：brew install pandoc）
+cd code
+npm ci
+npm run verify
+npm run dev
 ```
 
-## 部署（Cloudflare Pages）
+`verify` 跑类型检查、测试和构建，无需 API key。`dev` 会启动交互式 CLI，调用模型需要配置 `ANTHROPIC_API_KEY`，可放在 `code/.env` 里。安装和可用命令见 [CLI 说明](code/README.md)。
 
-| 配置项 | 值 |
-|---|---|
-| Framework preset | Astro |
-| Build command | `npm run build` |
-| Build output directory | `dist` |
-| 环境变量 | `NODE_VERSION=22` |
+- `cli-checkpoint-15`：第 15 章结束时的代码与测试。
+- `cli-reference-v1.0.0`：完整 CLI 参考实现。
+- `site-v0.1.0`：本次课程站点版本。
 
-自定义域名：`build-your-own-ai-agent.com`（域名在 Cloudflare Registrar，同面板绑定）。
+## 本地预览网站
 
-## License
+在仓库根目录运行：
 
-代码 [MIT](https://opensource.org/licenses/MIT) · 书稿文字 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+```bash
+npm ci
+npm run dev
+npm run build
+```
+
+网站用 Astro 构建，课程正文放在 `src/content/docs/`。Cloudflare Pages 使用 `npm run build`，输出目录为 `dist/`，Node.js 版本为 22。
+
+代码采用 [MIT](LICENSE)，书稿文字采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。

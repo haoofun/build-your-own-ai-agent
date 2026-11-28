@@ -675,8 +675,7 @@ img, svg { display: block; }
   width: 6px; height: 6px; border-radius: 50%; flex: none;
   box-sizing: border-box;
 }
-.sidebar-status.s-writing { background: var(--warning); }
-.sidebar-status.s-planned { background: transparent; border: 1px solid var(--border-strong); }
+.sidebar-status.s-notes { background: var(--warning); }
 .sidebar-status.s-published { background: var(--text-1); }
 .sidebar-item-num {
   font-family: var(--font-mono);
@@ -769,42 +768,6 @@ img, svg { display: block; }
   font-size: var(--text-sm);
   color: var(--text-2);
 }
-
-/* ---- 章节 tutor copy bar ----------------------------------------------- */
-.chapter-copy-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 20px 0 28px;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-alt);
-}
-.chapter-copy-label {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  color: var(--text-3);
-  flex: 1;
-  min-width: 0;
-}
-.chapter-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  background: transparent;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  cursor: pointer;
-  transition: border-color 0.15s, color 0.15s;
-  flex: none;
-}
-.chapter-copy-btn:hover { border-color: var(--border-strong); color: var(--text-2); }
 
 /* ---- 分页 --------------------------------------------------------------- */
 .pager {

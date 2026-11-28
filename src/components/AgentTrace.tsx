@@ -121,7 +121,7 @@ export default function AgentTrace({
   )
 }
 
-// 默认演示：ch05 里程碑——修一个失败的测试（跑→看→改→再跑）
+// 默认演示：ch04 里程碑——修一个失败的测试（跑→看→改→再跑）
 const DEFAULT_EVENTS: IslandEvent[] = [
   { role: 'user', text: 'tests/sum.test.ts 挂了，帮我修一下。' },
   { role: 'assistant', text: '我先把测试跑一遍，看失败在哪。' },
@@ -132,7 +132,7 @@ const DEFAULT_EVENTS: IslandEvent[] = [
   { role: 'tool_use', name: 'read_file', input: { path: 'src/sum.ts' } },
   { role: 'tool_result', exit: 0, text: 'export const sum = (a, b) => a + b + 1;' },
   { role: 'assistant', text: '末尾多加了 1，去掉它。' },
-  { role: 'tool_use', name: 'edit', input: { path: 'src/sum.ts', old_string: 'a + b + 1', new_string: 'a + b' } },
+  { role: 'tool_use', name: 'edit_file', input: { path: 'src/sum.ts', old_string: 'a + b + 1', new_string: 'a + b' } },
   { role: 'permission', text: '写入 src/sum.ts', decision: 'allowed' },
   { role: 'tool_result', exit: 0, text: 'edited src/sum.ts · 1 change' },
   { role: 'tool_use', name: 'bash', input: { command: 'npx vitest run sum.test.ts' } },

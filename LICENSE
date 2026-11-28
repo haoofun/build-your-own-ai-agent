@@ -22,6 +22,6 @@ SOFTWARE.
 
 ---
 
-本许可证适用于本仓库中的代码（code/、.vitepress/、scripts/ 等）。
-书稿文字内容（book/ 目录下的 markdown 正文）采用 CC BY-NC-SA 4.0 许可：
+本许可证适用于本仓库中的代码（code/、网站源码、脚本和正文中的代码示例）。
+书稿文字内容（src/content/docs/ 下的课程正文）采用 CC BY-NC-SA 4.0 许可：
 https://creativecommons.org/licenses/by-nc-sa/4.0/
