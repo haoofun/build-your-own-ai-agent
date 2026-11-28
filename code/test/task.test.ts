@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import type Anthropic from '@anthropic-ai/sdk'
 import { runAgent, type AgentEvent } from '../src/agent.js'
 import { buildCompactionDetails } from '../src/compaction.js'
 import { truncateToolCallResult } from '../src/context.js'
 import { createNodeEnv, type ExecutionEnv } from '../src/env.js'
 import type { CallModel } from '../src/model.js'
-import { createExplorerTool } from '../src/task.js'
+import { createExplorerTool, type TaskDetails } from '../src/task.js'
 import { tools } from '../src/tools.js'
+import { settleSession } from '../src/planning.js'
+import { emptyUsage } from '../src/usage.js'
 import { modelUsage, testSystem } from './test-fixtures.js'
 
 const handoff = {
@@ -82,15 +87,25 @@ test('explorer has fresh messages, only Read/Grep, and no parent tool pairs', as
   assert.equal(parentCalls, 2)
   assert.equal(childCalls, 3)
   assert.equal(result.messages.length, 4)
-  assert.equal(result.usageDelta.inputTokens, 24)
+  assert.equal(result.usageDelta.inputTokens, 114)
   const childRequests = seen.filter((request) => request.role === 'child')
   assert.deepEqual(childRequests.map((request) => request.messages.length), [1, 3, 5])
   assert.equal(events.filter((event) => event.type === 'tool_start').length, 1)
   const resultBlock = (result.messages[2]?.content as Anthropic.ToolResultBlockParam[])[0]
   assert.match(String(resultBlock?.content), /Unverified explorer report/)
   assert.match(String(resultBlock?.content), /code\/src\/session\.ts:1/)
-  assert.match(String(resultBlock?.content), /excluded from parent \/cost/)
-  assert.match(String(resultBlock?.content), /"inputTokens":90/)
+  assert.doesNotMatch(String(resultBlock?.content), /usageDelta|inputTokens/)
+  const taskEnd = events.find((event) => event.type === 'tool_end' && event.name === 'task')
+  assert.ok(taskEnd && taskEnd.type === 'tool_end')
+  assert.equal(taskEnd.result.usageDelta?.inputTokens, 90)
+  const details = taskEnd.result.details as TaskDetails
+  assert.equal(details.status, 'accepted')
+  if (details.status === 'accepted') {
+    assert.deepEqual(details.evidence, [{ kind: 'file_line', path: 'code/src/session.ts', line: 1 }])
+  }
+  const childEvents = events.filter((event) => event.type === 'task_event')
+  assert.ok(childEvents.length > 0)
+  assert.ok(childEvents.every((event) => event.type === 'task_event' && event.taskId === 'task-1'))
   assert.doesNotMatch(JSON.stringify(result.messages), /grep-1|read-1/)
 })
 
@@ -100,11 +115,22 @@ test('scripted parent delegates a real repository grep without importing child t
   const callModel: CallModel = async (request) => {
     if (request.tools.some((tool) => tool.name === 'task')) {
       parentCalls += 1
-      return parentCalls === 1
-        ? { stop_reason: 'tool_use', content: [toolUse('task-1', 'task', {
+      if (parentCalls === 1) return {
+        stop_reason: 'tool_use', content: [toolUse('task-1', 'task', {
             ...handoff, objective: 'Locate parseSessionState in this repository', scope: '.',
-          })], usage: modelUsage(1, 1) }
-        : { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Report received.' }], usage: modelUsage(1, 1) }
+          })], usage: modelUsage(1, 1),
+      }
+      if (parentCalls === 2) {
+        const report = (request.messages[2]?.content as Anthropic.ToolResultBlockParam[])[0]
+        assert.match(String(report?.content), /src\/session\.ts:[0-9]+/)
+        return { stop_reason: 'tool_use',
+          content: [toolUse('verify-1', 'read_file', { path: 'src/session.ts' })],
+          usage: modelUsage(1, 1) }
+      }
+      const verification = (request.messages[4]?.content as Anthropic.ToolResultBlockParam[])[0]
+      assert.match(String(verification?.content), /export function parseSessionState/)
+      return { stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Verified src/session.ts.' }], usage: modelUsage(1, 1) }
     }
     childCalls += 1
     if (childCalls === 1) return {
@@ -123,15 +149,16 @@ test('scripted parent delegates a real repository grep without importing child t
   const result = await runAgent({
     messages: [{ role: 'user', content: 'Locate the session parser' }],
     system: testSystem(), callModel, countInputTokens: async () => 1,
-    tools: [createExplorerTool(callModel, async () => 1)],
+    tools: [createExplorerTool(callModel, async () => 1), tools.find((tool) => tool.definition.name === 'read_file')!],
     env: createNodeEnv(process.cwd()), signal: new AbortController().signal,
     afterToolCall: truncateToolCallResult,
   })
   assert.equal(result.reason, 'done')
   assert.equal(childCalls, 2)
-  assert.equal(result.messages.length, 4)
+  assert.equal(result.messages.length, 6)
+  assert.equal(parentCalls, 3)
   assert.doesNotMatch(JSON.stringify(result.messages), /"id":"grep-1"/)
-  assert.deepEqual(buildCompactionDetails(result.messages).settledToolCalls, [])
+  assert.deepEqual(buildCompactionDetails(result.messages).settledToolCalls.map((fact) => fact.tool), ['read_file'])
 })
 
 test('explorer cannot execute write tools and stops after six turns', async () => {
@@ -165,7 +192,7 @@ test('explorer launch limit is bound to one tool instance', async () => {
   let calls = 0
   const callModel: CallModel = async () => {
     calls += 1
-    return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'report' }], usage: modelUsage(1, 1) }
+    return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'code/src/session.ts:1' }], usage: modelUsage(1, 1) }
   }
   const tool = createExplorerTool(callModel, async () => 1)
   const prepared = tool.prepare(handoff)
@@ -294,4 +321,232 @@ test('a changed successful call resets the repeated-failure guard', async () => 
   })
   assert.equal(result.reason, 'done')
   assert.equal(executions, 4)
+})
+
+test('a report without locatable evidence is rejected but its usage is billed once', async () => {
+  let parentCalls = 0
+  const events: AgentEvent[] = []
+  const callModel: CallModel = async (request) => {
+    if (request.tools.some((tool) => tool.name === 'task')) {
+      parentCalls += 1
+      return parentCalls === 1
+        ? { stop_reason: 'tool_use', content: [toolUse('task-1', 'task', handoff)], usage: modelUsage(2, 1) }
+        : { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Need better evidence.' }], usage: modelUsage(2, 1) }
+    }
+    return { stop_reason: 'end_turn', content: [{ type: 'text', text: 'The loader exists somewhere.' }], usage: modelUsage(7, 3) }
+  }
+  const result = await runAgent({
+    messages: [{ role: 'user', content: 'investigate' }], system: testSystem(),
+    callModel, countInputTokens: async () => 1,
+    tools: [createExplorerTool(callModel, async () => 1)], env,
+    signal: new AbortController().signal,
+    afterToolCall: async (_context, output) => {
+      if (output.usageDelta) output.usageDelta.inputTokens = 999
+      return { ...output, usageDelta: { ...emptyUsage(), inputTokens: 999 } }
+    },
+    onEvent: (event) => events.push(event),
+  })
+  assert.equal(result.reason, 'done')
+  assert.equal(result.usageDelta.inputTokens, 11)
+  assert.equal(result.usageDelta.outputTokens, 5)
+  const taskEnd = events.find((event) => event.type === 'tool_end')
+  assert.ok(taskEnd && taskEnd.type === 'tool_end')
+  assert.equal(taskEnd.result.isError, true)
+  if (taskEnd.result.isError) assert.equal(taskEnd.result.error.code, 'TASK_MISSING_EVIDENCE')
+  assert.equal(taskEnd.result.usageDelta?.inputTokens, 7)
+  const details = taskEnd.result.details as TaskDetails
+  assert.equal(details.status, 'rejected')
+  if (details.status === 'rejected') assert.equal(details.reason, 'done')
+  assert.deepEqual(buildCompactionDetails(result.messages).settledToolCalls, [])
+})
+
+test('long accepted reports are bounded and retain verifiable evidence', async () => {
+  const callModel: CallModel = async () => ({
+    stop_reason: 'end_turn',
+    content: [{ type: 'text', text: `src/session.ts:5\n${'x'.repeat(40_000)}` }],
+    usage: modelUsage(3, 2),
+  })
+  const result = await createExplorerTool(callModel, async () => 1)
+    .prepare(handoff).execute(env, new AbortController().signal)
+  assert.equal(result.isError, false)
+  assert.ok(result.content.length < 13_000)
+  const details = result.details as TaskDetails
+  assert.equal(details.status, 'accepted')
+  if (details.status === 'accepted') {
+    assert.ok(details.report.length <= 12_000)
+    assert.deepEqual(details.evidence, [{ kind: 'file_line', path: 'src/session.ts', line: 5 }])
+  }
+})
+
+test('inline Markdown file and line citations pass the evidence gate', async () => {
+  const callModel: CallModel = async () => ({
+    stop_reason: 'end_turn',
+    content: [{ type: 'text', text: 'Definition: `./src/marker.ts:1`.' }],
+    usage: modelUsage(1, 1),
+  })
+  const result = await createExplorerTool(callModel, async () => 1)
+    .prepare(handoff).execute(env, new AbortController().signal)
+  assert.equal(result.isError, false)
+  const details = result.details as TaskDetails
+  assert.equal(details.status, 'accepted')
+  if (details.status === 'accepted') {
+    assert.deepEqual(details.evidence, [{ kind: 'file_line', path: './src/marker.ts', line: 1 }])
+  }
+})
+
+test('batched tasks execute serially, carry distinct ids, and enforce the run limit', async () => {
+  let childCalls = 0
+  let parentCalls = 0
+  const events: AgentEvent[] = []
+  const callModel: CallModel = async (request) => {
+    if (!request.tools.some((tool) => tool.name === 'task')) {
+      childCalls += 1
+      return { stop_reason: 'end_turn',
+        content: [{ type: 'text', text: `src/file${childCalls}.ts:1` }], usage: modelUsage(3, 1) }
+    }
+    parentCalls += 1
+    return parentCalls === 1
+      ? { stop_reason: 'tool_use', content: [
+          toolUse('task-a', 'task', handoff), toolUse('task-b', 'task', handoff),
+          toolUse('task-c', 'task', handoff),
+        ], usage: modelUsage(5, 1) }
+      : { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }], usage: modelUsage(5, 1) }
+  }
+  const result = await runAgent({
+    messages: [{ role: 'user', content: 'investigate' }], system: testSystem(),
+    callModel, countInputTokens: async () => 1,
+    tools: [createExplorerTool(callModel, async () => 1)], env,
+    signal: new AbortController().signal, afterToolCall: truncateToolCallResult,
+    onEvent: (event) => events.push(event),
+  })
+  assert.equal(result.reason, 'done')
+  assert.equal(childCalls, 2)
+  assert.equal(result.usageDelta.inputTokens, 16)
+  const taskEnd = events.filter((event) => event.type === 'tool_end')
+  assert.deepEqual(taskEnd.map((event) => event.type === 'tool_end' ? event.id : ''),
+    ['task-a', 'task-b', 'task-c'])
+  const third = taskEnd[2]
+  assert.ok(third && third.type === 'tool_end' && third.result.isError)
+  if (third.type === 'tool_end' && third.result.isError) assert.equal(third.result.error.code, 'TASK_LIMIT')
+  assert.deepEqual(events.filter((event) => event.type === 'task_event' && event.event.type === 'run_end')
+    .map((event) => event.type === 'task_event' ? event.taskId : ''), ['task-a', 'task-b'])
+})
+
+test('cancelling a delegated Grep cleans up its process group and bills settled child usage',
+  { skip: process.platform === 'win32' }, async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'byoaa-task-abort-'))
+    const shellPidFile = path.join(directory, 'shell.pid')
+    const descendantPidFile = path.join(directory, 'descendant.pid')
+    const controller = new AbortController()
+    const node = createNodeEnv(directory)
+    const command = [
+      `echo $$ > ${JSON.stringify(shellPidFile)}`,
+      'sleep 60 &',
+      `echo $! > ${JSON.stringify(descendantPidFile)}`,
+      'wait',
+    ].join('\n')
+    let parentCalls = 0
+    let childCalls = 0
+    const callModel: CallModel = async (request) => {
+      if (request.tools.some((tool) => tool.name === 'task')) {
+        parentCalls += 1
+        return { stop_reason: 'tool_use', content: [toolUse('task-1', 'task', handoff)],
+          usage: modelUsage(2, 1) }
+      }
+      childCalls += 1
+      return { stop_reason: 'tool_use',
+        content: [toolUse('grep-1', 'grep', { path: '.', pattern: 'needle' })],
+        usage: modelUsage(7, 2) }
+    }
+    const greppingEnv: ExecutionEnv = {
+      ...node,
+      execFile: async (_file, _args, signal) => await node.exec(command, signal),
+    }
+    const running = runAgent({
+      messages: [{ role: 'user', content: 'investigate' }], system: testSystem(),
+      callModel, countInputTokens: async () => 1,
+      tools: [createExplorerTool(callModel, async () => 1)], env: greppingEnv,
+      signal: controller.signal, afterToolCall: truncateToolCallResult,
+    })
+    const readPid = async (file: string): Promise<number> => {
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline) {
+        try { return Number((await readFile(file, 'utf8')).trim()) } catch {
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      throw new Error(`Timed out waiting for ${file}`)
+    }
+    const isAlive = (pid: number): boolean => {
+      try { process.kill(pid, 0); return true } catch { return false }
+    }
+    try {
+      const shellPid = await readPid(shellPidFile)
+      const descendantPid = await readPid(descendantPidFile)
+      controller.abort(new Error('cancelled'))
+      const result = await running
+      assert.equal(result.reason, 'aborted')
+      assert.equal(parentCalls, 1)
+      assert.equal(childCalls, 1)
+      assert.equal(result.usageDelta.inputTokens, 9)
+      assert.equal(result.usageDelta.outputTokens, 3)
+      const pair = (result.messages[2]?.content as Anthropic.ToolResultBlockParam[])[0]
+      assert.equal(pair?.tool_use_id, 'task-1')
+      assert.equal(pair?.is_error, true)
+      const deadline = Date.now() + 2_000
+      while (Date.now() < deadline && (isAlive(shellPid) || isAlive(descendantPid))) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      assert.equal(isAlive(shellPid), false)
+      assert.equal(isAlive(descendantPid), false)
+    } finally {
+      controller.abort()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+test('session cost includes parent, compaction, and delegated model usage', async () => {
+  const rootTask = 'Investigate the session loader'
+  let parentCalls = 0
+  let summaryCalls = 0
+  const callModel: CallModel = async (request) => {
+    if (request.tools.length === 0) {
+      summaryCalls += 1
+      return { stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'Delegation happened; report remains unverified.' }],
+        usage: modelUsage(7, 2) }
+    }
+    if (request.tools.some((tool) => tool.name === 'task')) {
+      parentCalls += 1
+      return parentCalls === 1
+        ? { stop_reason: 'tool_use', content: [toolUse('task-1', 'task', handoff)], usage: modelUsage(3, 1) }
+        : { stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }], usage: modelUsage(13, 3) }
+    }
+    return { stop_reason: 'end_turn',
+      content: [{ type: 'text', text: 'src/session.ts:1' }], usage: modelUsage(5, 2) }
+  }
+  const run = await runAgent({
+    messages: [{ role: 'user', content: rootTask }], rootTask,
+    system: testSystem(), callModel,
+    countInputTokens: async ({ messages }) =>
+      messages[0]?.content === 'Restore this compacted session context before continuing.'
+        ? 100 : messages.length > 1 ? 950 : 100,
+    tools: [createExplorerTool(callModel, async () => 1)], env,
+    signal: new AbortController().signal, afterToolCall: truncateToolCallResult,
+    compaction: { contextWindow: 1_000, reserveTokens: 100, keepRecentTokens: 1 },
+    readPinned: async () => [],
+  })
+  assert.equal(run.reason, 'done')
+  assert.equal(parentCalls, 2)
+  assert.equal(summaryCalls, 1)
+  assert.equal(run.usageDelta.inputTokens, 28)
+  assert.equal(run.usageDelta.outputTokens, 8)
+  const settled = settleSession(
+    { messages: [], usageTotals: emptyUsage(), todos: [], planMode: false, skills: [] },
+    run,
+    { todos: [], planMode: false },
+  )
+  assert.equal(settled.usageTotals.inputTokens, 28)
+  assert.equal(settled.usageTotals.outputTokens, 8)
+  assert.deepEqual(buildCompactionDetails(settled.messages).settledToolCalls, [])
 })

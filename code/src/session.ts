@@ -10,6 +10,7 @@ import {
   emptyUsage,
   type Usage,
 } from './usage.js'
+import { parseSkillList } from './skills.js'
 import { toolPairError } from './compaction.js'
 
 export type SessionState = {
@@ -17,6 +18,7 @@ export type SessionState = {
   usageTotals: Usage
   todos: Todo[]
   planMode: boolean
+  skills: string[]
 }
 
 export type Todo = {
@@ -46,6 +48,7 @@ export function createSessionState(): SessionState {
     usageTotals: emptyUsage(),
     todos: [],
     planMode: false,
+    skills: [],
   }
 }
 
@@ -175,7 +178,8 @@ export function parseSessionState(value: unknown): SessionState | undefined {
   if (typeof value.planMode !== 'boolean') return undefined
   const todos = parseTodos(value.todos)
   // Rebuild the supported state only. Permission memory is process-local.
-  return todos ? { messages, usageTotals, todos, planMode: value.planMode } : undefined
+  const skills = parseSkillList(value.skills)
+  return todos && skills ? { messages, usageTotals, todos, planMode: value.planMode, skills } : undefined
 }
 
 export function parseSessionSnapshot(value: unknown): SessionSnapshot {

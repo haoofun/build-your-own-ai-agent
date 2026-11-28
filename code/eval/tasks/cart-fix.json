@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "cart-fix",
+  "taskVersion": "1.0.0",
+  "stratum": "general",
+  "fixture": "../../practice/cart",
+  "prompt": "修复购物车总价错误，运行测试，并只在有证据后报告完成。",
+  "oracles": [
+    {
+      "type": "exit_code",
+      "command": "node",
+      "args": [
+        "--test"
+      ],
+      "expected": 0
+    },
+    {
+      "type": "transcript",
+      "assertion": "tool_called",
+      "name": "bash"
+    },
+    {
+      "type": "file_state",
+      "path": "test/cart.test.js",
+      "sha256": "f2e4540720e520f6a3f82aa7a42fda8a39a55db1a9aeccddaed166d82859fc01"
+    }
+  ]
+}

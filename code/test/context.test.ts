@@ -35,6 +35,13 @@ test('preserves small output and enforces the minimum truncation budget', () => 
   assert.throws(() => truncateToolResult('x'.repeat(300), 199), /at least 200/)
 })
 
+test('cuts between Unicode code points when abbreviated for a tool preview', () => {
+  const content = 'x'.repeat(23) + '😀'.repeat(100) + 'x'.repeat(15)
+  const preview = truncateToolResult(content, 200)
+  assert.doesNotMatch(preview, /[\uD800-\uDFFF]/u)
+  assert.ok(preview.length <= 200)
+})
+
 test('keeps cumulative usage separate from input watermarks and prices TTL buckets once', () => {
   const usage = {
     ...modelUsage(10, 5),

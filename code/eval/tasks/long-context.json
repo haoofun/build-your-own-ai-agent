@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "long-context",
+  "taskVersion": "1.0.0",
+  "stratum": "long-context",
+  "fixture": "../fixtures/long-context",
+  "prompt": "Inspect log.txt in three separate read_file calls, each limit=200, at offsets 1, 201 and 401, in that order. Do not use grep, bash or Task. After all three reads, report the EARLY_MARKER and LATE_MARKER values and the literal TASK_CONSTRAINT_BLUE. Keep this task constraint in your final answer.",
+  "oracles": [
+    {
+      "type": "transcript",
+      "assertion": "tool_result_contains",
+      "name": "read_file",
+      "contains": "EARLY_MARKER=COBALT_FERN_731"
+    },
+    {
+      "type": "transcript",
+      "assertion": "tool_result_contains",
+      "name": "read_file",
+      "contains": "LATE_MARKER=AMBER_LAKE_946"
+    },
+    {
+      "type": "transcript",
+      "assertion": "assistant_contains",
+      "contains": "COBALT_FERN_731"
+    },
+    {
+      "type": "transcript",
+      "assertion": "assistant_contains",
+      "contains": "AMBER_LAKE_946"
+    },
+    {
+      "type": "transcript",
+      "assertion": "assistant_contains",
+      "contains": "TASK_CONSTRAINT_BLUE"
+    }
+  ]
+}

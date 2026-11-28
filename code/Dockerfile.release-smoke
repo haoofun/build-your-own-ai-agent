@@ -1,0 +1,6 @@
+FROM node:22-bookworm-slim
+COPY build-your-own-ai-agent-1.0.0.tgz /tmp/agent.tgz
+RUN npm install --global /tmp/agent.tgz --ignore-scripts && rm /tmp/agent.tgz \
+    && mkdir /fixture && printf 'BYOAA_OFFLINE_SMOKE_NEEDLE\n' > /fixture/input.txt
+WORKDIR /fixture
+CMD ["byoaa", "--offline-smoke"]

@@ -1,286 +1,251 @@
+#!/usr/bin/env node
 import path from 'node:path'
-import readline from 'node:readline/promises'
-import {
-  runAgent,
-  type AgentEvent,
-  type BeforeToolCall,
-} from './agent.js'
-import { nodeEnv } from './env.js'
-import {
-  countInputTokensAnthropic,
-  callModelAnthropic,
-  type ModelRequest,
-  type ModelResponse,
-} from './model.js'
-import {
-  checkApproval,
-  type ApprovalChoice,
-} from './permission.js'
+import { access } from 'node:fs/promises'
+import type { BeforeToolCall } from './agent.js'
+import { runAgent } from './agent.js'
+import { createNodeEnv } from './env.js'
+import { createAnthropicRuntime } from './model.js'
 import { callModelWithRetry } from './retry.js'
-import {
-  buildSystemPrompt,
-  contextUpdateBlocks,
-  readContextSnapshot,
-  type ContextSnapshot,
-} from './system.js'
-import {
-  tools,
-  type ApprovalRequest,
-} from './tools.js'
+import { buildSystemPrompt, contextUpdateBlocks, readContextSnapshot, type ContextSnapshot } from './system.js'
+import { commitSessionSnapshot, loadSessionSnapshot, type SessionState } from './session.js'
+import { createSessionDraft, planContextMessage, planModeBlock, settleSession, todoContextMessage } from './planning.js'
+import { estimateCostUsd } from './usage.js'
 import { truncateToolCallResult } from './context.js'
-import { createExplorerTool } from './task.js'
-import {
-  commitSessionSnapshot,
-  loadSessionSnapshot,
-} from './session.js'
-import {
-  createSessionDraft,
-  planModeBlock,
-  planningTools,
-  planContextMessage,
-  settleSession,
-  todoContextMessage,
-} from './planning.js'
-import {
-  estimateCostUsd,
-} from './usage.js'
+import { skillMessages } from './skills.js'
+import { compactSession, skillSession } from './commands.js'
+import { createParentTools } from './tool-assembly.js'
+import { closeMcpConnections, loadMcpConfig, startMcpServers } from './mcp.js'
+import { createSafeRenderer, terminalText } from './renderer.js'
+import { applyTerminalApproval } from './terminal-approval.js'
+import { createTerminalInput, InputClosedError } from './terminal-input.js'
+import { formatHelp } from './help.js'
 
-if (!process.env.ANTHROPIC_API_KEY) {
-  console.error('Please set ANTHROPIC_API_KEY')
-  process.exit(1)
-}
+const COMPACTION = { contextWindow: 200_000, reserveTokens: 24_000, keepRecentTokens: 16_000, summaryMaxTokens: 2048 }
+class SessionCommitError extends Error {}
 
-const SESSION_FILE = path.join(nodeEnv.cwd, '.byoaa', 'session.jsonl')
-const loaded = await loadSessionSnapshot(SESSION_FILE, nodeEnv.cwd)
-if (loaded.warning) console.warn(loaded.warning)
-let session = loaded.snapshot.state
-
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-})
-const system = buildSystemPrompt()
-let contextSnapshot: ContextSnapshot | undefined
-let activeController: AbortController | undefined
-
-async function callModel(request: ModelRequest): Promise<ModelResponse> {
-  return await callModelWithRetry(
-    callModelAnthropic,
-    request,
-  )
-}
-
-function renderEvent(event: AgentEvent): void {
-  switch (event.type) {
-    case 'text_delta':
-      process.stdout.write(event.text)
-      return
-    case 'tool_start':
-      console.log(
-        `\ntool_use> ${event.name}: ${JSON.stringify(event.input)}`,
-      )
-      return
-    case 'tool_end':
-      console.log(
-        `${event.result.isError ? 'tool_error' : 'tool_result'}> ${event.result.content}`,
-      )
-      return
-    case 'model_retry':
-      console.log(
-        `\nretry> attempt ${event.attempt} in ${event.delayMs}ms: ${event.error}`,
-      )
-      return
-    case 'context_usage':
-      console.log(
-        `\ncontext> next estimate ${event.nextEstimatedInputTokens}` +
-        (event.lastObservedInputTokens === undefined
-          ? ''
-          : ` / last observed ${event.lastObservedInputTokens}`),
-      )
-      return
-    case 'compaction_start':
-      console.log(`\ncompaction> summarizing at ${event.beforeTokens} input tokens`)
-      return
-    case 'compaction_end':
-      console.log(`compaction> ${event.beforeTokens} -> ${event.afterTokens} input tokens`)
-      return
-    case 'run_end':
-      console.log(
-        `\n  · ${event.usageDelta.inputTokens} in / ${event.usageDelta.outputTokens} out · ${event.reason}`,
-      )
-      if (event.reason === 'failed') {
-        console.log(`error> [${event.error.code}] ${event.error.message}`)
-      }
+async function main(): Promise<void> {
+  const args = process.argv.slice(2)
+  const flags = new Set(['--help', '--version', '--verbose', '--offline-smoke', '--no-mcp'])
+  const values = new Set(['--prompt', '--session', '--model', '--max-turns'])
+  const options = new Map<string, string>()
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (flags.has(arg)) options.set(arg, 'true')
+    else if (values.has(arg) && args[i + 1] && !args[i + 1]!.startsWith('--')) options.set(arg, args[++i]!)
+    else throw new Error(`Unknown or incomplete argument: ${arg}`)
   }
-}
-
-const allowedForSession = new Set<string>()
-
-async function askApproval(
-  request: ApprovalRequest,
-  signal: AbortSignal,
-): Promise<ApprovalChoice> {
-  const answer = (
-    await rl.question(
-      `Allow ${request.description}? [y]es / [a]lways / [N]o: `,
-      { signal },
-    )
-  ).trim().toLowerCase()
-
-  if (answer === 'y' || answer === 'yes') {
-    return 'once'
-  }
-  if (answer === 'a' || answer === 'always') {
-    return 'session'
-  }
-  return 'deny'
-}
-
-async function confirmPlanExit(plan: string, signal: AbortSignal): Promise<boolean> {
-  if (!process.stdin.isTTY || !process.stdout.isTTY) return false
-  console.log(`\nProposed plan:\n${plan.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ')}\n`)
-  const answer = (await rl.question(
-    'The agent requests to exit plan mode. Approve this plan? [y/N]: ',
-    { signal },
-  )).trim().toLowerCase()
-  return answer === 'y' || answer === 'yes'
-}
-
-function onInterrupt(): void {
-  if (activeController && !activeController.signal.aborted) {
-    activeController.abort()
-    console.log('\nCancelling current run...')
+  if (options.has('--help')) { process.stdout.write(`${formatHelp()}\n`); return }
+  if (options.has('--version')) { process.stdout.write('1.0.0\n'); return }
+  if (options.has('--offline-smoke')) {
+    const { runOfflineSmoke } = await import('./offline-smoke.js')
+    await runOfflineSmoke({ cwd: process.cwd(), stdout: process.stdout, stderr: process.stderr })
     return
   }
-
-  rl.close()
-  process.exit(130)
-}
-
-// 交互式终端里 readline 开着 raw mode，Ctrl+C 不会被翻译成 SIGINT
-// 信号，只有注册了 rl 的监听器，readline 才会转发而不是关掉自己。
-// 非终端输入（管道、CI）没有 raw mode，仍然走 process 的信号。
-process.on('SIGINT', onInterrupt)
-rl.on('SIGINT', onInterrupt)
-
-console.log(
-  'model: claude-haiku-4-5 (input /exit to exit)',
-)
-
-while (true) {
-  const line = (await rl.question('you> ')).trim()
-  if (line === '/exit') break
-  if (line === '') continue
-  // readline loop 内，在普通 prompt 分支之前：
-  if (line === '/cost') {
-    console.log(
-      `usage> ${session.usageTotals.inputTokens} input + ` +
-      `${session.usageTotals.cacheReadInputTokens} cache read + ` +
-      `${session.usageTotals.cacheCreationInputTokens} cache write / ` +
-      `${session.usageTotals.outputTokens} output`,
-    )
-    console.log(
-      `cost> $${estimateCostUsd(session.usageTotals).toFixed(6)} ` +
-      '(Claude Haiku 4.5 list price)',
-    )
-    console.log('cost> Explorer child usage is excluded until chapter 16; each task result displays its child usage.')
-    continue
-  }
-
-  if (line === '/plan' || line === '/plan off') {
-    const enabled = line === '/plan'
-    if (session.planMode !== enabled) {
-      const nextSession = {
-        ...session,
-        messages: [...session.messages, planContextMessage(enabled)],
-        planMode: enabled,
-      }
-      session = await commitSessionSnapshot(SESSION_FILE, nodeEnv.cwd, nextSession)
-    }
-    console.log(`plan> ${enabled ? 'on' : 'off'}`)
-    continue
-  }
-
-  const controller = new AbortController()
-  activeController = controller
-  const draft = createSessionDraft(session)
-  const beforeToolCall: BeforeToolCall = async (context, signal) => {
-    const blocked = planModeBlock(draft, context)
-    if (blocked) return blocked
-    if (!context.approval) return { action: 'continue' }
-
-    const allowed = await checkApproval(
-      context.approval, nodeEnv, signal, allowedForSession, askApproval,
-    )
-    if (allowed) return { action: 'continue' }
-    return {
-      action: 'block',
-      reason: `User denied permission for ${context.approval.description}. Do not repeat the same tool call; explain the constraint and choose a safer alternative.`,
-    }
-  }
-
-  try {
-    const nextSnapshot = await readContextSnapshot(
-      nodeEnv,
-      undefined,
-      controller.signal,
-    )
-    const updates = contextUpdateBlocks(
-      contextSnapshot,
-      nextSnapshot,
-    )
-    const input = [
-      ...session.messages,
-      ...(updates.length === 0
-        ? []
-        : [{
-            role: 'user' as const,
-            content: updates,
-          }]),
-      { role: 'user' as const, content: line },
-    ]
-
-    let compactedDuringRun = false
-    const result = await runAgent({
-      messages: input,
-      rootTask: line,
-      system,
-      callModel,
-      tools: [...tools, ...planningTools(draft, confirmPlanExit), createExplorerTool(callModel, countInputTokensAnthropic)],
-      env: nodeEnv,
-      signal: controller.signal,
-      onEvent: (event) => {
-        if (event.type === 'compaction_end') compactedDuringRun = true
-        renderEvent(event)
-      },
-      beforeToolCall,
-      countInputTokens: countInputTokensAnthropic,
-      afterToolCall: truncateToolCallResult,
-      compaction: {
-        contextWindow: 200_000,
-        reserveTokens: 24_000,
-        keepRecentTokens: 16_000,
-        summaryMaxTokens: 2_048,
-      },
-      // A tool may have changed CLAUDE.md or Git state during this run.
-      // Re-read disk immediately before rebuilding pinned context.
-      readPinned: async (signal) => {
-        const current = await readContextSnapshot(nodeEnv, undefined, signal)
-        return [{
-          role: 'user',
-          content: contextUpdateBlocks(undefined, current),
-        }, todoContextMessage(draft.todos), planContextMessage(draft.planMode)]
-      },
+  const maxTurns = Number(options.get('--max-turns') ?? '30')
+  if (!Number.isSafeInteger(maxTurns) || maxTurns <= 0) throw new Error('--max-turns must be a positive integer')
+  const env = createNodeEnv()
+  let sessionFile = env.absolutePath(options.get('--session') ?? '.byoaa/session.jsonl')
+  const loaded = await loadSessionSnapshot(sessionFile, env.cwd)
+  let session = loaded.snapshot.state
+  if (loaded.warning) process.stderr.write(`${loaded.warning}\n`)
+  let snapshot: ContextSnapshot | undefined
+  let runtime: ReturnType<typeof createAnthropicRuntime> | undefined
+  const model = options.get('--model') ?? 'claude-haiku-4-5-20251001'
+  const getRuntime = () => {
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('Please set ANTHROPIC_API_KEY')
+    return runtime ??= createAnthropicRuntime({
+      apiKey: process.env.ANTHROPIC_API_KEY, model, maxTokens: 8192,
+      baseURL: process.env.ANTHROPIC_BASE_URL,
     })
-
-    const nextSession = settleSession(session, result, draft)
-    session = await commitSessionSnapshot(SESSION_FILE, nodeEnv.cwd, nextSession)
-    // The compacted history contains a fresh snapshot, but the next prompt
-    // should send a full snapshot again rather than diff against stale state.
-    contextSnapshot = compactedDuringRun ? undefined : nextSnapshot
+  }
+  const callModel: ReturnType<typeof createAnthropicRuntime>['callModel'] = (request) =>
+    callModelWithRetry(getRuntime().callModel, request)
+  const countInputTokens: ReturnType<typeof createAnthropicRuntime>['countInputTokens'] = (request) =>
+    getRuntime().countInputTokens(request)
+  const input = createTerminalInput(process.stdin, process.stderr, process.stdin.isTTY === true)
+  const allowedForSession = new Set<string>()
+  let active: AbortController | undefined
+  let stopping = false
+  const interrupt = () => {
+    if (active && !active.signal.aborted) active.abort(new Error('Cancelled by user'))
+    else { stopping = true; input.close() }
+  }
+  const terminate = () => { stopping = true; active?.abort(new Error('Terminated')); input.close() }
+  process.on('SIGINT', interrupt)
+  process.on('SIGTERM', terminate)
+  input.onInterrupt(interrupt)
+  const warn = (message: string) => process.stderr.write(`${terminalText(message)}\n`)
+  const confirmPlan = async (plan: string, signal: AbortSignal) => {
+    if (!process.stdin.isTTY) return false
+    const answer = await input.question(`\nProposed plan:\n${terminalText(plan)}\nApprove this plan? [y/N] `, { signal })
+    signal.throwIfAborted()
+    return /^(y|yes)$/i.test(answer.trim())
+  }
+  const parentTools = (state: SessionState, remote = mcp.tools) => createParentTools({
+    draft: createSessionDraft(state), confirmPlan, callModel, countInputTokens, remote,
+  })
+  const commit = async (next: SessionState) => {
+    try { session = await commitSessionSnapshot(sessionFile, env.cwd, next) }
+    catch (cause) { throw new SessionCommitError('Session save status is unknown; stopping.', { cause }) }
+  }
+  const readPinned = async (signal: AbortSignal, state = session) => {
+    const current = await readContextSnapshot(env, undefined, signal)
+    return [
+      { role: 'user' as const, content: contextUpdateBlocks(undefined, current) },
+      todoContextMessage(state.todos), planContextMessage(state.planMode), ...skillMessages(state.skills),
+    ]
+  }
+  let mcp: Awaited<ReturnType<typeof startMcpServers>> = { tools: [], connections: [] }
+  try {
+    active = new AbortController()
+    if (!options.has('--no-mcp')) {
+      try {
+        const config = await loadMcpConfig(env.cwd)
+        mcp = await startMcpServers(config, new Set(parentTools(session, []).local.map((t) => t.definition.name)), env.cwd, active.signal, warn)
+      } catch (error) {
+        if (active.signal.aborted) throw error
+        warn(`mcp> disabled: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    active = undefined
+    if (process.stdin.isTTY && !options.has('--prompt')) warn(`model: ${model}; /help for commands`)
+    let promptConsumed = false
+    while (!stopping) {
+      let line: string
+      try {
+        if (options.has('--prompt')) {
+          if (promptConsumed) break
+          line = options.get('--prompt')!
+          promptConsumed = true
+        } else line = await input.question(process.stdin.isTTY ? 'you> ' : '')
+      } catch (error) { if (error instanceof InputClosedError) break; throw error }
+      line = line.trim()
+      if (!line) continue
+      const controller = new AbortController()
+      active = controller
+      const signal = controller.signal
+      try {
+        if (line.startsWith('/')) {
+          const separator = line.search(/\s/)
+          const command = separator < 0 ? line : line.slice(0, separator)
+          const argument = separator < 0 ? '' : line.slice(separator).trim()
+          switch (command) {
+            case '/exit': stopping = true; break
+            case '/help': process.stdout.write(`${formatHelp()}\n`); break
+            case '/plan': {
+              if (argument !== '' && argument !== 'off') throw new Error('Usage: /plan [off]')
+              const enabled = argument !== 'off'
+              if (session.planMode !== enabled) await commit({ ...session, planMode: enabled, messages: [...session.messages, planContextMessage(enabled)] })
+              process.stdout.write(`plan> ${enabled ? 'on' : 'off'}\n`)
+              break
+            }
+            case '/cost':
+              process.stdout.write(`usage> ${JSON.stringify(session.usageTotals)}\n`)
+              process.stdout.write(`cost> $${estimateCostUsd(session.usageTotals).toFixed(6)} (Haiku 4.5 reference price; custom models may differ)\n`)
+              break
+            case '/skill': {
+              const next = await skillSession(session, argument, env, signal)
+              if (next !== session) await commit(next)
+              process.stdout.write('skill> loaded (identical bodies are deduplicated)\n')
+              break
+            }
+            case '/context': {
+              const table = parentTools(session)
+              const candidate = await readContextSnapshot(env, undefined, signal)
+              const updates = contextUpdateBlocks(snapshot, candidate)
+              const request = {
+                messages: [...session.messages, ...(updates.length ? [{ role: 'user' as const, content: updates }] : [])],
+                system: buildSystemPrompt(), signal,
+              }
+              const local = await countInputTokens({ ...request, tools: table.local.map((t) => t.definition) })
+              const all = await countInputTokens({ ...request, tools: table.all.map((t) => t.definition) })
+              process.stdout.write(`context> ${all} estimated input tokens before the next task; ${Math.max(0, all - local)} from MCP definitions\n`)
+              break
+            }
+            case '/compact': {
+              const result = await compactSession({
+                current: session, config: COMPACTION, callModel, countInputTokens,
+                system: buildSystemPrompt(), signal,
+                tools: parentTools(session).all.map((t) => t.definition), pinned: await readPinned(signal),
+              })
+              await commit(result.next)
+              if ('error' in result) throw result.error
+              snapshot = undefined
+              process.stdout.write('compact> saved\n')
+              break
+            }
+            case '/resume': {
+              if (!argument) throw new Error('Usage: /resume <file>')
+              const file = env.absolutePath(argument)
+              await access(file)
+              const candidate = await loadSessionSnapshot(file, env.cwd, { allowCwdMismatch: true })
+              if (candidate.snapshot.cwd !== env.cwd) {
+                if (!process.stdin.isTTY) throw new Error('Cross-cwd resume requires interactive confirmation')
+                const answer = await input.question(`Session cwd ${JSON.stringify(candidate.snapshot.cwd)}; continue in ${JSON.stringify(env.cwd)}? [y/N] `, { signal })
+                if (!/^(y|yes)$/i.test(answer.trim())) throw new Error('Resume cancelled')
+              }
+              signal.throwIfAborted()
+              session = candidate.snapshot.state
+              sessionFile = file
+              snapshot = undefined
+              allowedForSession.clear()
+              if (candidate.warning) warn(candidate.warning)
+              process.stdout.write(`resume> ${terminalText(file)}\n`)
+              break
+            }
+            default: throw new Error(`Unknown command: ${command}`)
+          }
+          continue
+        }
+        const draft = createSessionDraft(session)
+        const table = createParentTools({ draft, confirmPlan, callModel, countInputTokens, remote: mcp.tools })
+        const nextSnapshot = await readContextSnapshot(env, undefined, signal)
+        const updates = contextUpdateBlocks(snapshot, nextSnapshot)
+        const beforeToolCall: BeforeToolCall = async (context, currentSignal) => {
+          const blocked = planModeBlock(draft, context)
+          if (blocked) return blocked
+          return applyTerminalApproval(context, currentSignal, {
+            env, rl: input, stderr: process.stderr, stdinIsTTY: process.stdin.isTTY === true, allowedForSession,
+          })
+        }
+        const renderer = createSafeRenderer({
+          stdout: process.stdout, stderr: process.stderr,
+          stdoutIsTTY: process.stdout.isTTY === true && process.stderr.isTTY === true && !process.env.NO_COLOR && process.env.TERM !== 'dumb',
+          columns: process.stdout.columns ?? 80, verbose: options.has('--verbose'),
+        })
+        let compacted = false
+        try {
+          const result = await runAgent({
+            messages: [...session.messages, ...(updates.length ? [{ role: 'user' as const, content: updates }] : []), { role: 'user', content: line }],
+            rootTask: line, system: buildSystemPrompt(), callModel, countInputTokens,
+            tools: table.all, env, signal, maxTurns, beforeToolCall,
+            afterToolCall: truncateToolCallResult, compaction: COMPACTION,
+            readPinned: (s) => readPinned(s, { ...session, todos: draft.todos, planMode: draft.planMode }),
+            onEvent(event) { if (event.type === 'compaction_end') compacted = true; renderer.onEvent(event) },
+          })
+          await commit(settleSession(session, result, draft))
+          snapshot = compacted ? undefined : nextSnapshot
+          if (options.has('--prompt') && result.reason !== 'done') process.exitCode = 1
+        } finally { renderer.close() }
+      } catch (error) {
+        if (error instanceof SessionCommitError) throw error
+        warn(`error> ${error instanceof Error ? error.message : String(error)}`)
+        if (options.has('--prompt')) process.exitCode = 1
+      } finally { active = undefined }
+    }
   } finally {
-    activeController = undefined
+    input.close()
+    process.removeListener('SIGINT', interrupt)
+    process.removeListener('SIGTERM', terminate)
+    await closeMcpConnections(mcp.connections)
   }
 }
 
-rl.close()
+// EPIPE is a normal downstream close (e.g. | head). Still take the cleanup path.
+process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+  if (error.code !== 'EPIPE') process.stderr.write(`output_error> ${error.message}\n`)
+  process.exitCode = error.code === 'EPIPE' ? 0 : 1
+  process.emit('SIGTERM')
+})
+try { await main() }
+catch (error) { process.stderr.write(`${terminalText(error instanceof Error ? error.message : String(error))}\n`); process.exitCode = 1 }

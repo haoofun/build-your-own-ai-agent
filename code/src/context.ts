@@ -18,12 +18,11 @@ export function truncateToolResult(
   // 为含精确省略计数的 marker 预留固定空间，保证返回值严格不超限。
   const markerReserve = 160
   const contentBudget = maxChars - markerReserve
-  const headLength = Math.floor(contentBudget * 0.6)
-  const tailLength = contentBudget - headLength
-  const omitted = content.slice(
-    headLength,
-    content.length - tailLength,
-  )
+  const headEnd = Math.floor(contentBudget * 0.6)
+  const tailStart = content.length - (contentBudget - headEnd)
+  const head = content.slice(0, headEnd).replace(/[\uD800-\uDBFF]$/u, '')
+  const tail = content.slice(tailStart).replace(/^[\uDC00-\uDFFF]/u, '')
+  const omitted = content.slice(head.length, content.length - tail.length)
   const marker =
     `\n\n[tool output truncated: omitted ${omitted.length} characters` +
     ` and ${newlineCount(omitted)} line breaks]\n\n`
@@ -32,9 +31,7 @@ export function truncateToolResult(
     throw new Error('truncation marker exceeded its reserved space')
   }
 
-  return content.slice(0, headLength) +
-    marker +
-    content.slice(content.length - tailLength)
+  return head + marker + tail
 }
 
 export const truncateToolCallResult: AfterToolCall = async (

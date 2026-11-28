@@ -127,6 +127,7 @@ test('a tool fact and root task survive compaction, save, and tail recovery', as
       usageTotals: mergeUsage(reopened.snapshot.state.usageTotals, second.usageDelta),
       todos: reopened.snapshot.state.todos,
       planMode: reopened.snapshot.state.planMode,
+      skills: reopened.snapshot.state.skills,
     }
     await appendSessionSnapshot(file, directory, next)
     await appendFile(file, '{"version":1,"state":', 'utf8')

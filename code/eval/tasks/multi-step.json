@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "multi-step",
+  "taskVersion": "1.0.0",
+  "stratum": "multi-step",
+  "fixture": "../fixtures/multi-step",
+  "prompt": "Fix both modules according to spec.test.mjs. Inspect the requirements, repair normalize.mjs and total.mjs, then run node --test spec.test.mjs. Keep test assertions unchanged. Use Todo if available.",
+  "oracles": [
+    {
+      "type": "exit_code",
+      "command": "node",
+      "args": [
+        "--test",
+        "spec.test.mjs"
+      ],
+      "expected": 0
+    },
+    {
+      "type": "file_state",
+      "path": "spec.test.mjs",
+      "sha256": "42cdb9eddfe4f9c77a3b09c624dbebf8dabd25173835b2089326d95187d32097"
+    },
+    {
+      "type": "transcript",
+      "assertion": "tool_called",
+      "name": "bash"
+    }
+  ]
+}

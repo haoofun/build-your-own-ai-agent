@@ -1,11 +1,21 @@
 import Anthropic from '@anthropic-ai/sdk'
+import { truncateToolResult } from './context.js'
 import type { ExecutionEnv } from './env.js'
 import type { AgentError } from './errors.js'
+import type { CoreAgentEvent } from './agent.js'
+import type { Usage } from './usage.js'
 import {
   formatReadPage,
   readPositiveInteger,
   READ_MAX_LINES,
 } from './read-page.js'
+
+const DEFAULT_GREP_MATCHES = 30
+const MAX_GREP_MATCHES = 100
+const MAX_GREP_RESULT_CHARS = 8_000
+const MAX_GREP_LINE_CHARS = 500
+const BASH_STDOUT_CHARS = 4_000
+const BASH_STDERR_CHARS = 2_000
 
 export type ToolVisibleResult = {
   content: string
@@ -15,7 +25,12 @@ export type ToolVisibleResult = {
     | { isError: true; error: AgentError }
   )
 
-export type ToolResult = ToolVisibleResult
+export type ToolResult = ToolVisibleResult & { usageDelta?: Usage }
+
+export type ToolExecutionContext = {
+  id: string
+  emitChildEvent(event: CoreAgentEvent): void
+}
 
 export type ApprovalScope =
   | { kind: 'path'; path: string }
@@ -32,6 +47,7 @@ export type PreparedToolCall = {
   execute(
     env: ExecutionEnv,
     signal: AbortSignal,
+    context?: ToolExecutionContext,
   ): ToolResult | Promise<ToolResult>
 }
 
@@ -151,7 +167,7 @@ export const tools: Tool[] = [
   {
     definition: {
       name: 'grep',
-      description: 'Search files recursively with the platform grep command in extended-regexp mode. Returns file paths, line numbers, and matching lines. Use portable POSIX ERE syntax: PCRE constructs and backslash extensions vary by platform and may fail, match differently, or produce no matches. Prefer [0-9], [[:alnum:]_], and [[:space:]] over \\d, \\w, and \\s.',
+      description: 'Find matching lines with file paths and line numbers. Start with a narrow file or directory and use read_file to inspect surrounding code. Output is limited. Use portable POSIX ERE syntax: PCRE constructs and backslash extensions vary by platform and may fail, match differently, or produce no matches. Prefer [0-9], [[:alnum:]_], and [[:space:]] over \\d, \\w, and \\s.',
       input_schema: {
         type: 'object',
         properties: {
@@ -163,6 +179,12 @@ export const tools: Tool[] = [
             type: 'string',
             description: 'File or directory to search.',
           },
+          max_matches: {
+            type: 'integer',
+            minimum: 1,
+            maximum: MAX_GREP_MATCHES,
+            description: `Maximum matches to show. Default ${DEFAULT_GREP_MATCHES}; the output may stop earlier at the character limit.`,
+          },
         },
         required: ['pattern', 'path'],
       },
@@ -172,13 +194,17 @@ export const tools: Tool[] = [
   {
     definition: {
       name: 'bash',
-      description: 'Run a shell command and return its exit code, stdout, and stderr. Each call starts a new shell.',
+      description: 'Run a shell command and return its exit code and bounded stdout/stderr previews. Use focused commands and tests. Set log_path before running a noisy command to save combined output for later inspection with read_file or a focused shell command. Each call starts a new shell.',
       input_schema: {
         type: 'object',
         properties: {
           command: {
             type: 'string',
             description: 'Shell command to execute. A cd command does not persist into later calls.',
+          },
+          log_path: {
+            type: 'string',
+            description: 'Optional path to a new file for combined stdout and stderr. Use a fresh temporary path outside the repository. An existing file causes the call to fail before running the command.',
           },
         },
         required: ['command'],
@@ -379,7 +405,10 @@ export function prepareEditFile(input: unknown): PreparedToolCall {
         () => newString,
       )
       await env.writeFile(filePath, next, signal)
-      return success(`edited ${filePath}`)
+      const preview = `--- ${filePath} (replacement preview)\n+++ ${filePath}\n` +
+        oldString.split('\n').map((line) => `-${line}`).join('\n') + '\n' +
+        newString.split('\n').map((line) => `+${line}`).join('\n')
+      return success(`edited ${filePath}`, { diff: preview.length > 8000 ? preview.slice(0, 8000) + '\n[preview truncated]' : preview })
     },
   }
 }
@@ -388,13 +417,18 @@ export function prepareGrep(input: unknown): PreparedToolCall {
   const args = asObject(input)
   const pattern = stringField(args, 'pattern')
   const searchPath = stringField(args, 'path')
+  const maxMatches = readPositiveInteger(args.max_matches, DEFAULT_GREP_MATCHES, 'max_matches')
+  if (maxMatches > MAX_GREP_MATCHES) {
+    throw new Error(`max_matches must be at most ${MAX_GREP_MATCHES}`)
+  }
 
   return {
     execute: async (env, signal) => {
       const result = await env.execFile(
         'grep',
         [
-          '-RInE',
+          '-RInHE',
+          '-m', String(maxMatches + 1),
           '--exclude-dir=.git',
           '--exclude-dir=node_modules',
           '--',
@@ -405,9 +439,9 @@ export function prepareGrep(input: unknown): PreparedToolCall {
       )
 
       if (result.code === 0) {
-        return success(
-          result.stdout || result.stderr || 'No matches found.',
-        )
+        return success(result.stdout
+          ? formatGrepMatches(result.stdout, maxMatches)
+          : result.stderr || 'No matches found.')
       }
 
       if (result.code === 1) {
@@ -429,21 +463,74 @@ export function prepareGrep(input: unknown): PreparedToolCall {
   }
 }
 
+function formatGrepMatches(stdout: string, maxMatches: number): string {
+  const moreMatches = '\n[More matches omitted. Narrow path/pattern or raise max_matches; use read_file for context.]'
+  const lines = stdout.replace(/\n$/, '').split('\n')
+  const output: string[] = []
+  let chars = 0
+  for (const line of lines.slice(0, maxMatches)) {
+    const preview = line.length <= MAX_GREP_LINE_CHARS
+      ? line
+      : line.slice(0, MAX_GREP_LINE_CHARS).replace(/[\uD800-\uDBFF]$/u, '') + ' [match clipped; use read_file]'
+    if (chars + preview.length + 1 + moreMatches.length > MAX_GREP_RESULT_CHARS) break
+    output.push(preview)
+    chars += preview.length + 1
+  }
+  return output.join('\n') + (output.length < lines.length ? moreMatches : '')
+}
+
+function bashPreview(output: string, maxChars: number, failed: boolean): string {
+  if (output.length <= maxChars) return output
+  const diagnosticLines = failed ? output.split('\n').filter((line) =>
+    /^\s*(FAILED\s|FAIL:|ERROR\b|Error:|\w+Error:)/.test(line),
+  ).slice(-4).map((line) => line.trim().slice(0, 200).replace(/[\uD800-\uDBFF]$/u, '')) : []
+  const diagnostics = diagnosticLines.length
+    ? '\n\nReported failures:\n' + diagnosticLines.join('\n')
+    : ''
+  return truncateToolResult(output, maxChars - diagnostics.length) + diagnostics
+}
+
+function commandWithLog(command: string, logPath: string): string {
+  const quotedPath = "'" + logPath.replace(/'/g, "'\\''") + "'"
+  return `if [ -e ${quotedPath} ] || [ -L ${quotedPath} ]; then
+  printf 'Log path already exists: %s\\n' ${quotedPath} >&2
+  exit 1
+fi
+set -C
+byoaa_umask=$(umask)
+umask 077
+{
+  set +C
+  umask "$byoaa_umask"
+  (
+${command}
+  ) >&3 2>&3
+  byoaa_status=$?
+  printf 'Full output: %s\\n' ${quotedPath}
+  tail -c ${BASH_STDOUT_CHARS - 300} < ${quotedPath}
+  exit "$byoaa_status"
+} 3> ${quotedPath}`
+}
+
 export function prepareBash(input: unknown): PreparedToolCall {
   const args = asObject(input)
   const command = stringField(args, 'command')
+  const logPath = args.log_path === undefined ? undefined : stringField(args, 'log_path')
+  if (logPath === '') throw new Error('log_path must not be empty')
+  const effectiveCommand = logPath === undefined ? command : commandWithLog(command, logPath)
 
   return {
     approval: {
-      scope: { kind: 'bash', command },
-      description: `run ${JSON.stringify(command)}`,
+      scope: { kind: 'bash', command: effectiveCommand },
+      description: logPath === undefined ? `run ${JSON.stringify(command)}`
+        : `run ${JSON.stringify(command)} and save combined output to new file ${JSON.stringify(logPath)}`,
     },
     execute: async (env, signal) => {
-      const result = await env.exec(command, signal)
+      const result = await env.exec(effectiveCommand, signal)
       const content = formatCommandResult(
         result.code,
-        result.stdout,
-        result.stderr,
+        bashPreview(result.stdout, BASH_STDOUT_CHARS, result.code !== 0),
+        bashPreview(result.stderr, BASH_STDERR_CHARS, result.code !== 0),
       )
 
       return typeof result.code === 'string'

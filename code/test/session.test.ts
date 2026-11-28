@@ -176,6 +176,7 @@ test('does not restore persisted permission memory', () => {
   assert.deepEqual(Object.keys(restored).sort(), [
     'messages',
     'planMode',
+    'skills',
     'todos',
     'usageTotals',
   ])

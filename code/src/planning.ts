@@ -15,16 +15,16 @@ export function createSessionDraft(state: SessionState): SessionDraft {
 export function todoContextMessage(todos: Todo[]): Anthropic.MessageParam {
   return {
     role: 'user',
-    content: `<current-todos replacement="true">\n${JSON.stringify(todos)}\n</current-todos>`,
+    content: [{ type: 'text', text: `<current-todos replacement="true">\n${JSON.stringify(todos)}\n</current-todos>` }],
   }
 }
 
 export function planContextMessage(planMode: boolean): Anthropic.MessageParam {
   return {
     role: 'user',
-    content: planMode
+    content: [{ type: 'text', text: planMode
       ? '<plan-mode enabled="true">Investigate and propose a plan. Approval requiring tools are blocked until plan mode is exited. Exiting requires host confirmation; approval for a plan never grants tool permission.</plan-mode>'
-      : '<plan-mode enabled="false">Plan mode is off. Normal tool approval still applies.</plan-mode>',
+      : '<plan-mode enabled="false">Plan mode is off. Normal tool approval still applies.</plan-mode>' }],
   }
 }
 
@@ -47,6 +47,7 @@ export function settleSession(
     usageTotals: mergeUsage(current.usageTotals, run.usageDelta),
     todos,
     planMode: draft.planMode,
+    skills: [...current.skills],
   }
 }
 

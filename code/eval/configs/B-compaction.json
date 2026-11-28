@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "name": "B-compaction",
+  "model": "claude-haiku-4-5-20251001",
+  "maxTurns": 12,
+  "maxTokensPerRequest": 2048,
+  "temperature": 0,
+  "timeoutMs": 180000,
+  "maxSettledTokens": 120000,
+  "maxUsd": 0.25,
+  "approvalPolicy": "allow_all_recorded",
+  "features": {
+    "compaction": true,
+    "todo": false
+  },
+  "pricingSnapshot": "eval/pricing/2026-11-09.json",
+  "compaction": {
+    "contextWindow": 16000,
+    "reserveTokens": 6000,
+    "keepRecentTokens": 1500,
+    "summaryMaxTokens": 1024
+  }
+}

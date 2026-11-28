@@ -46,7 +46,7 @@ export type RunResult = {
   context: ContextWatermark
 } & RunOutcome
 
-export type AgentEvent =
+export type CoreAgentEvent =
   | { type: 'text_delta'; text: string }
   | {
       type: 'tool_start'
@@ -74,6 +74,12 @@ export type AgentEvent =
       usageDelta: Usage
       context: ContextWatermark
     } & RunOutcome
+
+export type AgentEvent = CoreAgentEvent | {
+  type: 'task_event'
+  taskId: string
+  event: CoreAgentEvent
+}
 
 export type ToolCallContext = Readonly<{
   id: string
@@ -214,7 +220,12 @@ async function executeToolCall(
     opts.signal.throwIfAborted()
     let result: ToolResult
     try {
-      result = await prepared.execute(opts.env, opts.signal)
+      result = await prepared.execute(opts.env, opts.signal, {
+        id: toolUse.id,
+        emitChildEvent: (event) => opts.onEvent?.({
+          type: 'task_event', taskId: toolUse.id, event,
+        }),
+      })
     } catch (error) {
       if (opts.signal.aborted) {
         return errorResult(
@@ -225,12 +236,22 @@ async function executeToolCall(
       result = errorResult('TOOL_EXECUTION_FAILED', errorMessage(error))
     }
 
-    opts.signal.throwIfAborted()
-    return await opts.afterToolCall(
-      context,
-      result,
-      opts.signal,
-    )
+    const nestedUsage = result.usageDelta ? { ...result.usageDelta } : undefined
+    if (opts.signal.aborted) {
+      return { ...errorResult('TOOL_ABORTED', 'Tool result processing was cancelled.'),
+        ...(nestedUsage ? { usageDelta: nestedUsage } : {}) }
+    }
+    try {
+      const visible = await opts.afterToolCall(context, result, opts.signal)
+      const { usageDelta: _ignored, ...visibleResult } = visible as ToolVisibleResult & { usageDelta?: Usage }
+      return { ...visibleResult, ...(nestedUsage ? { usageDelta: nestedUsage } : {}) }
+    } catch (error) {
+      return {
+        ...errorResult(opts.signal.aborted ? 'TOOL_ABORTED' : 'TOOL_PIPELINE_FAILED',
+          opts.signal.aborted ? 'Tool result processing was cancelled.' : errorMessage(error)),
+        ...(nestedUsage ? { usageDelta: nestedUsage } : {}),
+      }
+    }
   } catch (error) {
     if (opts.signal.aborted) {
       return errorResult(
@@ -425,6 +446,7 @@ export async function runAgent(
           }
         } else {
           result = await executeToolCall(toolUse, opts)
+          if (result.usageDelta) addUsage(usageDelta, result.usageDelta)
           if (countsAsFailure(result)) {
             roundFailure ??= {
               call,

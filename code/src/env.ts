@@ -84,12 +84,13 @@ function killProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.S
   }
 }
 
-async function runChild(cwd: string, file: string, args: string[], shell: boolean, signal: AbortSignal): Promise<CommandResult> {
+async function runChild(cwd: string, processEnv: NodeJS.ProcessEnv, file: string, args: string[], shell: boolean, signal: AbortSignal): Promise<CommandResult> {
   signal.throwIfAborted()
 
   return await new Promise<CommandResult>((resolve, reject) => {
     const child = spawn(file, args, {
       cwd,
+      env: processEnv,
       shell,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -211,7 +212,9 @@ async function runChild(cwd: string, file: string, args: string[], shell: boolea
   })
 }
 
-export function createNodeEnv(cwd = process.cwd()): ExecutionEnv {
+export function createNodeEnv(cwd: string | { cwd: string; processEnv: NodeJS.ProcessEnv } = process.cwd()): ExecutionEnv {
+  const processEnv = typeof cwd === 'string' ? process.env : cwd.processEnv
+  cwd = typeof cwd === 'string' ? cwd : cwd.cwd
   const absoluteCwd = path.resolve(cwd)
   const absolutePath = (filePath: string) => path.resolve(absoluteCwd, filePath)
 
@@ -250,9 +253,9 @@ export function createNodeEnv(cwd = process.cwd()): ExecutionEnv {
         .sort((a, b) => a.name.localeCompare(b.name))
     },
 
-    exec: async (command, signal) => await runChild(absoluteCwd, command, [], true, signal),
+    exec: async (command, signal) => await runChild(absoluteCwd, processEnv, command, [], true, signal),
 
-    execFile: async (file, args, signal) => await runChild(absoluteCwd, file, args, false, signal),
+    execFile: async (file, args, signal) => await runChild(absoluteCwd, processEnv, file, args, false, signal),
   }
 }
 
