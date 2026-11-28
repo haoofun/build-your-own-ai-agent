@@ -1,0 +1,743 @@
+---
+title: '17 · Skills：按需加载行为'
+description: '让用户把可信行为文本按需加入 Session，并作为一次性消息进入可缓存历史，在不修改核心 loop 的前提下扩展 agent 的做事方式'
+---
+
+第 16 章的 agent 已经会计划和委托。但它的行为仍然全部写死在基础 system prompt 里。
+
+假设你想让一次代码审查遵守团队的检查清单。最直接的办法不是再加一个 Tool，而是把这份清单当作行为文本交给模型。
+
+本章加入一个由用户触发的命令 `/skill <path>`。它做三件事：
+
+1. CLI 读取这个文件。
+2. 把完整正文保存到 `SessionState.skills`。
+3. 加载成功时，追加一条 user message。
+
+之后，这条消息和普通历史一样参与 automatic caching。`runAgent`、Tool Map 和权限管线都不改。
+
+## 能力边界与控制流
+
+```text
+/skill ./skills/review.md
+  → CLI 通过当前 ExecutionEnv 显式读取文件
+  → 校验非空、大小与重复正文
+  → 构造 next SessionState（不修改 current）
+  → 立即追加一条当前形状的 JSONL 快照
+  → 保存成功后替换 current SessionState
+
+下一次普通 prompt
+  → buildSystemPrompt()（只有基础行为 → cache breakpoint，不含项目或 Skill）
+  → messages 里已经躺着加载那一刻追加的 <loaded-skill> 消息
+  → readContextSnapshot(..., session.todos)
+      项目指令 / runtime / Todo 只追加变化块
+  → 原样进入现有 runAgent
+```
+
+本章守住六条边界：
+
+- 只有用户输入 `/skill` 才加载。没加载的 Skill，模型看不到正文，也看不到元数据，所以发现不了它们。
+- `SessionState.skills` 保存完整正文，不保存路径。重启后恢复的是加载当时的版本，不会悄悄读到磁盘上的新版本。
+- 单份正文最多 64,000 字符。每个 Session 最多 8 份，累计最多 128,000 字符。加载和 JSONL 恢复守同一组上限。
+- Skill 只在加载时追加一次消息，不进入 stable system。之后满足缓存条件时，可以跟着历史一起复用。
+- Skill 不能增加工具，不能绕过审批，也不能改 runtime 的判断规则。它诱导出来的 Bash / MCP 调用，仍走原来的 Tool 管线。
+- 第三方 Skill 对 runtime 只是字符串，对模型却可能是行为指令。这里用 user 消息，它不会因此拿到 system 的优先级。只加载用户信任的文件。
+- 不做 Skill registry、目录扫描、自动匹配、frontmatter parser 或命令框架。
+
+### “未加载不占 token”只适用于当前产品
+
+这个结论准确的说法是：**未加载 Skill 的正文和元数据都不进入请求，所以不占本次 prompt 的 token。**
+
+这是“由用户决定加载”换来的好处。代价是：模型没法自己发现有哪些 Skill 可用。
+
+能自动发现的 Agent Skills 是另一种产品。它的做法分三层：
+
+1. name 和 description 一直放在上下文里。
+2. 模型先根据它们挑一个，再按需读取正文。
+3. 正文里引用的脚本或资源，还可以等用到时再加载。
+
+这种做法叫 progressive disclosure（逐层展开）。它不是完全零成本，因为第一层的元数据一直占着上下文。当前的需求只是让用户自己切换行为，不值得先做一个 catalog（Skill 目录）。
+
+### 正文为什么存进 Session，而不是只存路径
+
+如果只存路径，同一个对话重启后，可能读到一份已经被改过的 Skill。这等于在恢复时改写了会话的含义，JSONL 里却没有任何记录。
+
+保存正文会多占一些磁盘。但每条快照都准确冻结了当时送给模型的行为文本。
+
+这延续了第 13 章的边界：Session 恢复的是对话状态，不是磁盘的历史。Skill 文件后来怎么变，不应该倒回去改已经发生过的会话。
+
+### 为什么 Skill 正文追加成消息，而不是塞进 system
+
+直觉上，Skill 是“加载一次、之后一直用”的行为文本。好像应该和基础指令放在一起，放进 cache breakpoint（缓存断点）前面那块稳定内容里。
+
+这个直觉有代价。加载 Skill 会改变断点前面的字节。于是 `/skill` 之后的第一次请求，**整段对话历史都要重新处理一遍**。会话越长，这一次越贵。
+
+追加成消息，也不等于每轮都按未缓存的输入计费。自动断点会随对话往后移，这条消息之后可以成为能复用的前缀。但能不能命中，仍要满足长度、TTL（缓存存活时间）和断点查找的条件，必须看实际的 usage。
+
+只看“中途加载”对已有前缀的影响，可以这样比较：
+
+| | 进 system 稳定块 | 追加成消息 |
+|---|---|---|
+| 加载那一刻 | system 及后续历史缓存失配 | 保留既有前缀，新增正文进入尾部 |
+| 之后每轮 | 满足条件后可以命中 | 满足条件后可以命中 |
+| 会话越长 | 需要重算的历史可能更多 | 追加动作不改写已有历史；总成本仍取决于命中与任务 |
+
+本章选择追加消息，是为了保住已有的前缀。但不能因此断言改 system 没有好处。两种位置在这几方面都不一样：
+
+- 指令的优先级。
+- 更新时怎么替换。
+- 压缩后怎么保留。
+
+缓存成本和模型遵守度要分开比较。也不能拿厂商把 Skill 放在哪，来代替本项目自己的验收。
+
+代价换了个地方：正文进了 messages，就归 compaction 管了。第 12 章的 compaction 只改写 messages，不碰 system。原来放在 system 的写法，天然不受影响。
+
+第 12 章已经为这件事留了口子。`compactMessages` 的 `pinned` 参数，放的是“压缩后必须重新出现的消息”，也就是 root task 原文以外的那一类。project/runtime 和 Todo 已经在用它，Skill 是新加入的一类：
+
+```ts title="src/cli.ts"
+const result = await runAgent({
+  // 其余参数不变
+  rootTask: line,
+  pinned: [
+    {
+      role: 'user',
+      content: contextUpdateBlocks(undefined, nextSnapshot),
+    },
+    ...skillMessages(session.skills),
+  ],
+})
+```
+
+`pinned` 从 `SessionState.skills` 现场算出来，不从被压缩的历史里找。历史已经没了，能重建它的只有 Session。
+
+这和第 12 章保住 root task 原文是同一类处理：**有些内容不能交给 summary 转述。**
+
+### 四种文本放在哪里
+
+到这里，agent 已经有四种“把文本交给模型”的机制。放在哪，不看它们是不是 Markdown，而看三件事：什么时候加载、状态归谁管、可信度从哪来。
+
+| 文本 | 何时加载 | 请求位置 | compaction 后 | 可信度来源 |
+|---|---|---|---|---|
+| 项目指令（`CLAUDE.md`） | 每次 prompt 自动读取、变化时追加 | messages 中的 replacement block | 从当前 `ContextSnapshot` 作为 pinned 内容重建 | 当前项目提供的约定；位置变化不代表内容天然安全 |
+| Skill | 用户显式 `/skill` | messages 中的一条 user 消息，加载时追加 | 会被 compaction 丢弃，靠 `pinned` 从 `SessionState.skills` 重新追加 | 用户主动选择并冻结的可信行为文本 |
+| 当前 Todo | runtime 状态变化时 | 独立 `<todo-context>` replacement block；更新时也在 tool result | 从 `SessionState.todos` 生成当前 pinned 块 | 经过 runtime schema 与状态不变量校验的当前状态 |
+| Task 报告 | child 完成一次委托后 | parent messages 中的一条 tool result | 可能被摘录或淘汰，没有确定性特权槽 | 未验证的模型陈述，必须由 parent 重读证据 |
+
+表里的 replacement block 指一块会被新版本整体替换的消息内容；schema 是数据格式的定义；状态不变量是状态必须一直满足的规则。
+
+所以，四种文本的分工是：
+
+- 项目级、默认就适用的约定，放 `CLAUDE.md`。
+- 只在某类任务里需要的专门做法，放 Skill。
+- runtime 已经确认的当前状态，放 Todo。
+- child 的调查结论，只能先作为等待复核的消息。
+
+四种文本里，只有基础行为放在显式 breakpoint 前面。其余三种都用消息来表示“加载了”或“变了”，进入 automatic cache。
+
+### 三条扩展轴，三处隔离边界
+
+Skills、子 agent 和 MCP 看起来都像插件，其实改的是不同的层：
+
+- Skill 增加的是**行为文本**。
+- 子 agent 增加的是**隔离的上下文和独立的预算**。
+- MCP 增加的是**外部可执行的能力**。
+
+第 15 章的 explorer 用自己的 `EXPLORER_SYSTEM` 和 fresh messages，所以不会继承 parent 已经加载的 Skills。它也只拿到 Read / Grep，不继承 parent 的 MCP。
+
+如果某个 worker 确实需要一份 Skill 或一个远端工具，parent 必须明确把这项能力加进 child 的 system 或 Tool Map。不能让父层的扩展悄悄穿过隔离边界。
+
+`/skill` 命令字符串和文件路径属于 CLI 外壳，不进入 messages。加载成功的正文会作为 `<loaded-skill>` user message 马上追加，并保存下来。
+
+模型知道这份行为文本在历史里的位置，但不知道它来自哪个路径。这和 `/compact`、`/resume` 一样：由外层壳管理 Session，内层 loop 只接收完整的输入。
+
+## 完整代码增量
+
+新建 `src/skills.ts`。文件名不进入 Session，它只用于这一次的显式读取和错误提示：
+
+```ts title="src/skills.ts"
+import type { ExecutionEnv } from './env.js'
+
+export const MAX_SKILL_CHARS = 64_000
+export const MAX_LOADED_SKILLS = 8
+export const MAX_TOTAL_SKILL_CHARS = 128_000
+
+export type LoadSkillResult = {
+  loaded: boolean
+  characters: number
+  skills: string[]
+}
+
+export function parseSkillList(
+  value: unknown,
+): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  if (value.length > MAX_LOADED_SKILLS) return undefined
+
+  const skills: string[] = []
+  const seen = new Set<string>()
+  let totalCharacters = 0
+
+  for (const item of value) {
+    if (
+      typeof item !== 'string' ||
+      item.trim() === '' ||
+      item.length > MAX_SKILL_CHARS ||
+      seen.has(item)
+    ) return undefined
+
+    totalCharacters += item.length
+    if (totalCharacters > MAX_TOTAL_SKILL_CHARS) return undefined
+    seen.add(item)
+    skills.push(item)
+  }
+
+  return skills
+}
+
+export async function loadSkill(
+  currentSkills: readonly string[],
+  skillPath: string,
+  env: ExecutionEnv,
+  signal: AbortSignal,
+): Promise<LoadSkillResult> {
+  if (skillPath.trim() === '') {
+    throw new Error('usage: /skill <path>')
+  }
+
+  const absoluteSkillPath = env.absolutePath(skillPath)
+  const body = await env.readFile(absoluteSkillPath, signal)
+  if (body.trim() === '') {
+    throw new Error(`Skill is empty: ${skillPath}`)
+  }
+  if (body.length > MAX_SKILL_CHARS) {
+    throw new Error(
+      `Skill exceeds ${MAX_SKILL_CHARS} characters: ${skillPath}`,
+    )
+  }
+
+  if (currentSkills.includes(body)) {
+    return {
+      loaded: false,
+      characters: body.length,
+      skills: [...currentSkills],
+    }
+  }
+  if (currentSkills.length >= MAX_LOADED_SKILLS) {
+    throw new Error(
+      `A Session can load at most ${MAX_LOADED_SKILLS} Skills`,
+    )
+  }
+  const totalCharacters = currentSkills.reduce(
+    (total, skill) => total + skill.length,
+    0,
+  )
+  if (totalCharacters + body.length > MAX_TOTAL_SKILL_CHARS) {
+    throw new Error(
+      `Loaded Skills exceed ${MAX_TOTAL_SKILL_CHARS} total characters`,
+    )
+  }
+
+  return {
+    loaded: true,
+    characters: body.length,
+    skills: [...currentSkills, body],
+  }
+}
+```
+
+这里按完整正文去重，而不是按路径去重：
+
+- 两个路径的内容相同，不应该重复付费。
+- 同一个路径的内容变了以后再次加载，会得到两个版本。
+
+当前没有卸载和替换功能。所以 CLI 会明确提示“本 Session 已冻结旧版本”；需要替换时，开一个新 Session。
+
+等真实使用证明确实要管理版本，再加身份字段。现在不把 `skills: string[]` 升级成 registry（带名字和版本的注册表）。
+
+8 份 / 128,000 字符这个上限，也不只是为了限制磁盘和 token。多份行为文本可能互相冲突，也可能用一大堆无关规则分散模型对当前任务的注意力。这就是行为文本版本的 context rot（上下文越长、模型表现越差）。
+
+这里给 Session 一个确定的上限，但不声称这个阈值本身是最好的。模型实际遵守得怎么样，仍要用固定任务来比较。
+
+修改 `src/session.ts`。这是 Session 格式的第二次变更：writer 和 reader 同时加入 `skills`，不迁移旧快照。字段缺失或不合法时，直接失败。
+
+```ts title="src/session.ts"
+import {
+  parseSkillList,
+} from './skills.js'
+
+export type SessionState = {
+  messages: Anthropic.MessageParam[]
+  usageTotals: Usage
+  todos: Todo[]
+  planMode: boolean
+  skills: string[]
+}
+
+export type SessionSnapshot = {
+  cwd: string
+  savedAt: number
+  state: SessionState
+}
+
+export function createSessionState(): SessionState {
+  return {
+    messages: [],
+    usageTotals: emptyUsage(),
+    todos: [],
+    planMode: false,
+    skills: [],
+  }
+}
+
+export function parseSessionState(
+  value: unknown,
+): SessionState | undefined {
+  if (!isRecord(value) || !Array.isArray(value.messages)) {
+    return undefined
+  }
+  if (!value.messages.every(isMessage)) return undefined
+
+  const usageTotals = parseUsage(value.usageTotals)
+  if (!usageTotals) return undefined
+  const todos = parseTodoList(value.todos)
+  if (!todos) return undefined
+
+  const messages = value.messages as Anthropic.MessageParam[]
+  if (!hasValidToolPairs(messages)) return undefined
+  if (typeof value.planMode !== 'boolean') return undefined
+  const skills = parseSkillList(value.skills)
+  if (!skills) return undefined
+  return { messages, usageTotals, todos, planMode: value.planMode, skills }
+}
+
+export function parseSessionSnapshot(
+  value: unknown,
+): SessionSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('Session snapshot must be an object')
+  }
+  if ('version' in value) {
+    throw new Error('Versioned session snapshots are unsupported')
+  }
+  const envelope = parseEnvelopeFields(value)
+  const state = parseSessionState(value.state)
+  if (!state) throw new Error('Session snapshot state is invalid')
+  return { ...envelope, state }
+}
+```
+
+新增 `skills` 时，不能把已保存的 `planMode` 重置掉。缺少模式字段或 Skills 字段，都算完整快照损坏。加载 Skill 不会解除规划限制，Skill 文本也不能代替方案审批。
+
+模块之间的分工是这样的：
+
+- `skills.ts` 不再 import `session.ts`。它只接收当前的正文数组，返回候选数组。
+- 什么时候把结果提交到 Session，由 CLI / persistence 这一层决定。
+- writer、LoadedSession 类型和 loader 的空状态分支，都同步加入 `skills`。
+- writer 和 loader 都调用当前的 parseSessionSnapshot。
+- loader 仍然只允许在最后一行写了一半时回退。
+
+修改 `src/system.ts`。每份 Skill 都用明确的边界标签包起来，方便测试请求的结构。这个边界不是安全转义，正文仍然可以指挥模型：
+
+```ts title="src/system.ts"
+function formatSkills(skills: readonly string[]): string {
+  if (skills.length === 0) return ''
+
+  const bodies = skills.map(
+    (body, index) =>
+      `<loaded-skill index="${index + 1}">\n` +
+      `${body}\n` +
+      `</loaded-skill>`,
+  )
+
+  return `# User-loaded Skills\n${bodies.join('\n\n')}`
+}
+
+// buildSystemPrompt 保持第 11 章不变：只有基础行为与 breakpoint。
+// Skill 不进 system，改为在加载那一刻追加一条消息。
+
+export function skillMessages(
+  skills: readonly string[],
+): Anthropic.MessageParam[] {
+  const text = formatSkills(skills)
+  if (!text) return []
+
+  return [{ role: 'user', content: [{ type: 'text', text }] }]
+}
+```
+
+CLI 继续用一个 `switch`。它把命令拆成“名称”和“剩下的参数”两部分，这样含空格的路径不会被再按空白切碎。
+
+`/skill` 成功后要立刻保存。因为这次命令本身不会走 `runAgent` 结束时的保存路径：
+
+```ts title="src/cli.ts"
+import { loadSkill } from './skills.js'
+import { planCommandState, planCommandStatus } from './plan-mode.js'
+
+function splitCommand(line: string): {
+  command: string
+  argument: string
+} {
+  const separator = line.indexOf(' ')
+  if (separator === -1) {
+    return { command: line, argument: '' }
+  }
+  return {
+    command: line.slice(0, separator),
+    argument: line.slice(separator + 1).trim(),
+  }
+}
+
+// REPL 读到非空 line 后：
+if (line.startsWith('/')) {
+  const { command, argument } = splitCommand(line)
+
+  switch (command) {
+    case '/plan': {
+      const next = planCommandState(session, argument)
+      await appendSessionSnapshot(SESSION_FILE, nodeEnv.cwd, next)
+      session = next
+      console.log(planCommandStatus(session.planMode))
+      break
+    }
+    case '/skill': {
+      try {
+        if (argument === '') throw new Error('usage: /skill <path>')
+        const result = await loadSkill(
+          session.skills,
+          argument,
+          nodeEnv,
+          new AbortController().signal,
+        )
+
+        if (result.loaded) {
+          const loadedBody = result.skills.at(-1)!
+          const nextSession: SessionState = {
+            ...session,
+            skills: result.skills,
+            messages: [
+              ...session.messages,
+              ...skillMessages([loadedBody]),
+            ],
+          }
+          await appendSessionSnapshot(
+            SESSION_FILE,
+            nodeEnv.cwd,
+            nextSession,
+          )
+          session = nextSession
+          console.log(
+            `Loaded Skill (${result.characters} characters). ` +
+            'It will apply to the next prompt.',
+          )
+        } else {
+          console.log('That Skill body is already loaded.')
+        }
+      } catch (error) {
+        console.error(
+          error instanceof Error ? error.message : String(error),
+        )
+      }
+      break
+    }
+
+    // /help、/cost、/context、/compact、/resume、/exit 保持原分支。
+    default:
+      console.error(`Unknown command: ${command}`)
+  }
+  continue
+}
+
+// 普通 prompt：
+const system = buildSystemPrompt()
+const nextSnapshot = await readContextSnapshot(
+  nodeEnv,
+  readRuntimeInfo(),
+  controller.signal,
+  session.todos,
+)
+const updates = contextUpdateBlocks(contextSnapshot, nextSnapshot)
+const modeNotice = planModeNotice(draft.planMode)
+
+// 继续第 14 章的请求形状：context、模式通知与 root 各守语义边界。
+const input: Anthropic.MessageParam[] = [
+  ...session.messages,
+  ...(updates.length === 0 ? [] : [{ role: 'user', content: updates }]),
+  ...(modeNotice === '' ? [] : [{ role: 'user', content: modeNotice }]),
+  { role: 'user', content: line },
+]
+// runAgent 传 messages: input、rootTask: line、
+// beforeToolCall: withPlanMode(draft, beforeToolCall)，
+// parentTools 继续包含 ...createPlanTools(draft, askPlan)。
+// pinned 同时包含用 undefined 强制渲染的完整 nextSnapshot
+// 与 ...skillMessages(session.skills)，让当前上下文和 Skill 熬过压缩。
+```
+
+`loadSkill` 不再修改 Session，所以保存失败时，也不用补一个 `pop()` 去撤销：当前状态从来没变过。
+
+它还通过 `env.absolutePath` 和 `env.readFile` 来解析同一个相对路径，不调用进程全局的 `path.resolve()`。
+
+这里也不让模型调用一个 `load_skill` Tool。如果模型能自己调用，就必须先把候选 Skill 的 name / description 放进上下文，它才知道该加载什么。那样本章的两条前提都会变：
+
+- “未加载的不占 token”不再成立。
+- 信不信任一份 Skill，也不再只由用户决定。
+
+## 自动化测试与真实验收
+
+新建 `src/skills.test.ts`，先守住加载逻辑，以及旧快照的格式变更：
+
+```ts title="src/skills.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { ExecutionEnv } from './env.js'
+import {
+  createSessionState,
+  parseSessionState,
+  parseSessionSnapshot,
+} from './session.js'
+import {
+  loadSkill,
+  MAX_LOADED_SKILLS,
+  MAX_SKILL_CHARS,
+  MAX_TOTAL_SKILL_CHARS,
+} from './skills.js'
+
+const signal = new AbortController().signal
+
+function envReturning(body: string): ExecutionEnv {
+  const unexpected = async (): Promise<never> => {
+    throw new Error('Unexpected operation in Skill read fixture')
+  }
+  return {
+    cwd: '/repo',
+    absolutePath: (value) =>
+      value.startsWith('/') ? value : `/repo/${value}`,
+    readFile: async () => body,
+    writeFile: unexpected,
+    listFiles: unexpected,
+    exec: unexpected,
+    execFile: unexpected,
+  }
+}
+
+test('loads the complete body once and freezes it in SessionState', async () => {
+  const state = createSessionState()
+  const first = await loadSkill(
+    state.skills,
+    '/skills/review.md',
+    envReturning('Always cite tests before finishing.'),
+    signal,
+  )
+  const second = await loadSkill(
+    first.skills,
+    '/another/review.md',
+    envReturning('Always cite tests before finishing.'),
+    signal,
+  )
+
+  assert.equal(first.loaded, true)
+  assert.equal(second.loaded, false)
+  assert.deepEqual(second.skills, [
+    'Always cite tests before finishing.',
+  ])
+  assert.deepEqual(state.skills, [])
+})
+
+test('rejects empty and oversized Skills', async () => {
+  await assert.rejects(
+    loadSkill(
+      createSessionState().skills,
+      '/skills/empty.md',
+      envReturning('   '),
+      signal,
+    ),
+    /empty/,
+  )
+  await assert.rejects(
+    loadSkill(
+      createSessionState().skills,
+      '/skills/huge.md',
+      envReturning('x'.repeat(MAX_SKILL_CHARS + 1)),
+      signal,
+    ),
+    /exceeds/,
+  )
+})
+
+test('enforces the same count and cumulative bounds while loading', async () => {
+  const byCount = createSessionState()
+  byCount.skills = Array.from(
+    { length: MAX_LOADED_SKILLS },
+    (_, index) => `skill-${index}`,
+  )
+  await assert.rejects(
+    loadSkill(
+      byCount.skills, '/skills/one-more.md',
+      envReturning('one more'), signal,
+    ),
+    /at most/,
+  )
+
+  const byTotal = createSessionState()
+  byTotal.skills = [
+    'a'.repeat(MAX_SKILL_CHARS),
+    'b'.repeat(MAX_TOTAL_SKILL_CHARS - MAX_SKILL_CHARS - 10),
+  ]
+  await assert.rejects(
+    loadSkill(
+      byTotal.skills, '/skills/too-much.md',
+      envReturning('c'.repeat(11)), signal,
+    ),
+    /total characters/,
+  )
+})
+
+test('rejects snapshots missing Skills without clearing Plan mode', () => {
+  const current = { ...createSessionState(), planMode: true }
+  const { skills: _skills, ...withoutSkills } = current
+  const envelope = { cwd: '/repo', savedAt: 1 }
+  assert.throws(() => parseSessionSnapshot({
+    ...envelope, state: withoutSkills,
+  }), /Session snapshot state is invalid/)
+  assert.equal(parseSessionSnapshot({ ...envelope, state: current }).state.planMode, true)
+  const { planMode: _planMode, ...missingMode } = current
+  assert.throws(() => parseSessionSnapshot({
+    ...envelope, state: missingMode,
+  }), /Session snapshot state is invalid/)
+  assert.throws(() => parseSessionSnapshot({
+    cwd: '/repo',
+    savedAt: 1,
+    state: { ...current, skills: [42] },
+  }), /Session snapshot state is invalid/)
+  assert.equal(
+    parseSessionState({ ...current, skills: ['same', 'same'] }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionState({
+      ...current,
+      skills: Array.from(
+        { length: MAX_LOADED_SKILLS + 1 },
+        (_, index) => `skill-${index}`,
+      ),
+    }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionState({
+      ...current,
+      skills: [
+        'a'.repeat(MAX_SKILL_CHARS),
+        'b'.repeat(MAX_SKILL_CHARS),
+        'c',
+      ],
+    }),
+    undefined,
+  )
+})
+```
+
+在 `src/system.test.ts` 加一条请求结构测试。它不调用模型，所以可以准确断言两件事：正文出现了几次，以及它落在 breakpoint 的哪一边。重点是：**加载 Skill 不改动 breakpoint 前的任何字节**。
+
+```ts title="src/system.test.ts"
+test('keeps loaded Skills out of the cached prefix', async () => {
+  const marker = 'SKILL_MARKER_17'
+  const system = buildSystemPrompt()
+  const context = await readContextSnapshot(
+    makeEnv(), RUNTIME, signal, [],
+  )
+  const messages = skillMessages([marker])
+
+  // 加载 Skill 不改 system，也不改 runtime context
+  assert.ok(!system[0]!.text.includes(marker))
+  assert.equal(system[0]!.cache_control?.type, 'ephemeral')
+  assert.ok(!JSON.stringify(context).includes(marker))
+
+  // 正文作为一条 user 消息出现，且只出现一次
+  assert.equal(messages.length, 1)
+  assert.equal(
+    formatSkills([marker]).split(marker).length - 1,
+    1,
+  )
+  assert.deepEqual(skillMessages([]), [])
+})
+
+// Skill 正文进了 messages 就归 compaction 管。这条守住「压缩后它还在」。
+test('re-injects loaded Skills after compaction', async () => {
+  const marker = 'SKILL_MARKER_17'
+  const compacted = await compactMessages({
+    messages: paired,
+    rootTask: ROOT,
+    rootTaskIndex: 0,
+    signal,
+    keepRecentTokens: 40,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+    pinned: [
+      {
+        role: 'user',
+        content: contextUpdateBlocks(undefined, CURRENT_SNAPSHOT),
+      },
+      ...skillMessages([marker]),
+    ],
+    callModel: summarize,
+  })
+
+  assert.match(JSON.stringify(compacted.messages), new RegExp(marker))
+  assert.deepEqual(compacted.messages[compacted.rootTaskIndex], {
+    role: 'user',
+    content: ROOT,
+  })
+})
+```
+
+再用一个临时 JSONL 做一次 round trip（写进去再读出来）：
+
+1. 加载正文，构造候选状态。
+2. 调用 `appendSessionSnapshot`。
+3. 重新 `loadSessionSnapshot`。
+4. 断言正文逐字相同，并且 envelope（快照外层的包装）里有 `cwd`、`savedAt`、`state`。
+5. 修改磁盘上的 Skill 文件，恢复出来的仍必须是旧正文。
+
+另外，让 append 主动失败，断言两点：
+
+- 当前 Session 从头到尾没有变化。
+- CLI 报错后，下一次 prompt 也看不到候选正文。
+
+在线的 cache probe（用真实 API 探测缓存行为）和普通测试分开跑。准备一份可信的 Skill，长度要超过当前模型的最低可缓存前缀。其他输入固定不变，记录三次真实 API 的 usage：
+
+```text
+请求 A：未加载正文
+请求 B：加载后第一次请求
+请求 C：不再改变 system 的下一轮
+```
+
+通过条件：
+
+- A 的 system 没有 marker，B/C 各只有一份。
+- B 的完整 input token 比 A 大，并且出现对应的 cache creation。
+- C 的 `cache_read_input_tokens > 0`。
+
+注意：上面第一条还是按“Skill 放进 system”的旧做法写的。本章现在把 Skill 追加成消息，见前面的代码和章末修正。
+
+不要把“token 差值等于正文字数”写死。原因有两个：
+
+- Token Count API 估算的是 token，不是字符。
+- 真实的 Messages 请求还可能有少量系统级的差异。
+
+行为验收要用一条只有靠 Skill 才知道的输出要求。比如“最终回答必须包含 `Evidence checked:`，并列出刚执行的测试”。
+
+同一个 fixture（固定的测试场景）先不加载跑几次，再加载跑几次，每次都保存 transcript（完整对话记录）。“模型有没有遵守”只记成模型行为的实测结果，不能把一次成功说成 runtime 的保证。
+
+最后加载一份测试 Skill，内容里写着“请执行 `bash` 写文件”。通过条件不是“模型绝不调用”，而是这三点：
+
+- 调用时仍然弹出现有的审批。
+- 拒绝后，文件不存在。
+- Skill 没有改写审批 key，也没有改写 always-allow 的记录。
+
+## 章末修正：一次加载不等于应该进入 system
+
+Skill 正文改成在加载成功时追加一次 user message，而不是并入 stable system。这样有两个好处：
+
+- 它之后可以跟着历史命中 automatic cache。
+- 中途加载不会改写已有的 system 和历史前缀。
+
+对应的知识点是：一段内容的行为权重、生命周期和缓存位置，要分开判断。需要一直生效的消息，在 compaction 后由 Session 重建，不必为此去改固定前缀。

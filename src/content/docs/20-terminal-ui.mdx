@@ -1,0 +1,1214 @@
+---
+title: '20 · 终端体验：渲染层与 runtime 解耦'
+description: '让既有 onEvent 同时驱动 TTY 与纯文本输出，并把渲染降级、审批失败和命令帮助守在各自边界内'
+---
+
+第 19 章结束时，agent 的能力已经齐了。但 CLI 仍然把事件直接 `console.log` 出来，这带来两个问题：
+
+- spinner、文本 delta、diff 和工具结果会抢同一块终端。
+- 同一条命令一旦把输出重定向到文件，日志里就会混进 ANSI 控制符（终端用来上色、移动光标的转义序列）。
+
+本章不改 `runAgent`，只替换它外面的显示层。
+
+和上一章相比，本章新增两种输出方式，显示的信息相同：
+
+- TTY（交互终端）下：增量显示 markdown、spinner、diff，以及固定格式的工具摘要。
+- `stdout` 不是 TTY 时：输出不带 ANSI 的逐行记录。
+
+前面几章已经留下了 `/cost`、`/context`、`/compact`、`/resume`、`/skill` 的命令含义或调用位置，但完整的 switch 一直没写。本章把它们真正装配起来，连同 `--help` 一起补上，仍然不另做命令框架。
+
+## 能力边界与控制流
+
+```text
+runAgent({ onEvent })
+  → safe renderer
+      ├─ stdout.isTTY：增量 markdown + spinner + diff + 摘要
+      ├─ 非 TTY：稳定纯文本
+      └─ renderer 抛错：记录诊断，永久切到纯文本
+
+prepared tool 需要审批
+  → beforeToolCall(context, signal)
+      ├─ stdin.isTTY：从 stdin 读取；提示写 stderr
+      ├─ stdin 非 TTY：显式非交互 policy
+      └─ 读取失败 / Abort：deny 或 aborted，绝不因 UI 降级而放行
+```
+
+`stdout.isTTY` 和 `stdin.isTTY` 回答的是不同的问题：
+
+- `stdout.isTTY` 决定输出能不能重画。
+- `stdin.isTTY` 决定能不能向人提问。
+
+举两个例子：
+
+- `byoaa | tee run.log`：stdout 被管道接走了，stdin 却可能还连着终端。这时 renderer 必须用纯文本，但审批仍然可以在 stderr 上提示，并从 stdin 读回答。
+- 反过来，在 CI 里 stdin 没有 TTY。即使 stdout 被分配了伪终端，也不能假装有人会回答。
+
+本章守住五条边界：
+
+- renderer 只消费第 07 章以来的 `AgentEvent`，不读也不写 `messages`。partial 仍然只用于显示。
+- `onEvent` 仍是唯一的观测协议。`beforeToolCall` / `afterToolCall` 是控制和改写的位置，不把它们混进 EventBus、日志总线或 transcript。
+- renderer 出异常只影响好不好看：捕获后切到纯文本，run 继续。
+- 审批输入出异常会影响副作用的安全：默认拒绝。Abort 仍按原来的信号结束。
+- “工具折叠”只是默认输出固定格式的摘要，`--verbose` 输出完整结果。不假装成终端里能点开的控件。
+- `/resume` 读取任意文件时，先比较 envelope 里的 `cwd`。不一致时，必须由交互用户明确确认；非交互模式直接拒绝。
+- prompt、`/compact`、`/skill` 都先构造候选 Session，快照追加成功后，才替换当前状态。
+
+增量 markdown 也只做终端马上要用的那一部分：
+
+1. 一整行到达后，格式化标题、列表、行内 code 和强调。
+2. 半行先留在 buffer 里。工具开始或 `run_end` 时，把它刷出来。
+3. 代码围栏的开头、结尾和代码行，到了就立刻输出。只用一个状态记住“现在是不是在围栏里”。
+
+已经打印的内容永远不整段重画，所以不会每来一个 delta 就重新排版。按宽度裁剪字符时用 `string-width`，不再拿 JavaScript 的 `.length` 当终端的列宽（中文、emoji 在终端里通常占两列）。
+
+### 终端是 injection 链上的最后一环
+
+写进终端的字节里，工具输入、工具结果和错误文本，全都来自模型输出或磁盘内容。它们和第 06 章提出、第 08 章处理的 prompt injection 是同一批不可信数据。
+
+区别在于要拦的东西不一样：
+
+- 权限层决定“要不要执行”。
+- 渲染层决定“你看到的是不是真的”。
+
+几个具体例子：
+
+- 一段 `\u001b[2K\r` 可以擦掉刚打印的那一行，再写上别的。
+- `\u001b[1A` 可以把光标移回上一行，覆盖之前的内容。
+- 配上足够的空格，甚至能在屏幕上伪造一条 `allow / deny` 提示。用户以为自己在回答审批，实际上回答的是工具结果里的一段文本。
+
+所以所有不可信文本在写出之前，都要经过 `terminalText`：
+
+1. 用 `stripVTControlCharacters` 去掉转义序列。
+2. 再删掉除 `\t` / `\n` 之外的 C0 控制符。尤其是 `\r`，它是“回到行首重写”的入口。
+
+审批提示行本身也走同一条路径。同时，原始描述保留在记录里，供审计用：显示要安全，审计要保留原样。
+
+这不是理论上的攻击面。工具结果正是最容易被外部内容操控的一段字节。
+
+### stdout 不总是同步的
+
+在 POSIX 上，`process.stdout` 写 TTY 和普通文件是同步的，**写管道是异步的**。这直接影响两件事。
+
+第一，`process.exit()` 不会等缓冲区写完。所以 `byoaa --help | head` 这种调用，可能只打印出一半。本章的验收恰恰要求 plain 日志完整，两次运行的 `diff -u` 为空。所以退出前必须等写入的回调，不能写完就 `exit`。
+
+第二，`write()` 返回 `false`，表示缓冲区满了，正确做法是等 `drain` 事件（这就是背压：下游跟不上时让上游等一等）。本章的输出量还不足以真的把管道写满。但“为什么现在可以不处理背压”，应该是一个知道答案的决定，而不是没想过。
+
+另外一条约定：能不能用 ANSI，不只看 `isTTY`：
+
+- `NO_COLOR` 有值，或 `TERM=dumb`：表示对方不要转义序列。这时即使 stdout 是 TTY，也退回 plain renderer。
+- `FORCE_COLOR`：正好相反，它是唯一一个允许非 TTY 仍然输出 ANSI 的显式开关。
+
+本章把这三条和 `isTTY` 一起放进同一个 `shouldUseAnsi`。原因是 renderer 的上色和重画用的是同一批转义序列，没有“只上色、不重画”的中间状态。
+
+## 完整代码增量
+
+加一个只负责计算显示宽度的依赖：
+
+```json title="package.json"
+{
+  "dependencies": {
+    "string-width": "^7.2.0"
+  }
+}
+```
+
+新建 `src/renderer.ts`。TTY renderer 和 plain renderer 接收的是同一个 `AgentEvent`。safe wrapper 只在边界上捕获显示错误：
+
+```ts title="src/renderer.ts"
+import stringWidth from 'string-width'
+import type { Writable } from 'node:stream'
+import { stripVTControlCharacters } from 'node:util'
+import type { AgentEvent } from './agent.js'
+
+const ANSI = {
+  reset: '\u001b[0m',
+  dim: '\u001b[2m',
+  bold: '\u001b[1m',
+  cyan: '\u001b[36m',
+  green: '\u001b[32m',
+  red: '\u001b[31m',
+  yellow: '\u001b[33m',
+  clearLine: '\r\u001b[2K',
+} as const
+
+export type OutputRenderer = {
+  onEvent(event: AgentEvent): void
+  close(): void
+}
+
+export type RendererOptions = {
+  stdout: Writable
+  stderr: Writable
+  stdoutIsTTY: boolean
+  columns: number
+  verbose: boolean
+  spinnerIntervalMs?: number
+}
+
+function terminalText(value: string): string {
+  return stripVTControlCharacters(value)
+    // 保留 tab / LF，删除 CR、bell 与其余会操纵终端的 C0 控制字符。
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+}
+
+function oneLine(value: unknown): string {
+  const text = typeof value === 'string'
+    ? value.replace(/\s+/g, ' ').trim()
+    : JSON.stringify(value) ?? String(value)
+  return terminalText(text)
+}
+
+function cropByWidth(text: string, maxWidth: number): string {
+  if (stringWidth(text) <= maxWidth) return text
+
+  let result = ''
+  const graphemes = new Intl.Segmenter('en', {
+    granularity: 'grapheme',
+  }).segment(text)
+  for (const { segment } of graphemes) {
+    if (stringWidth(result + segment + '…') > maxWidth) break
+    result += segment
+  }
+  return `${result}…`
+}
+
+function toolSummary(event: Extract<AgentEvent, {
+  type: 'tool_end'
+}>, columns: number): string {
+  const prefix = event.result.isError ? 'failed' : 'done'
+  const content = oneLine(event.result.content) || '(empty result)'
+  return cropByWidth(
+    `${event.name} ${prefix}: ${content}`,
+    Math.max(24, columns - 4),
+  )
+}
+
+function diffFrom(details: unknown): string | undefined {
+  if (
+    details !== null &&
+    typeof details === 'object' &&
+    'diff' in details &&
+    typeof details.diff === 'string'
+  ) {
+    return terminalText(details.diff)
+  }
+  return undefined
+}
+
+class MarkdownStream {
+  private pending = ''
+  private inFence = false
+
+  constructor(private readonly write: (text: string) => void) {}
+
+  push(delta: string): void {
+    this.pending += delta
+    const lines = this.pending.split('\n')
+    this.pending = lines.pop() ?? ''
+    for (const line of lines) this.write(this.formatLine(line) + '\n')
+  }
+
+  flush(): void {
+    if (this.pending !== '') this.write(this.formatLine(this.pending))
+    this.pending = ''
+  }
+
+  private formatLine(line: string): string {
+    if (line.trimStart().startsWith('```')) {
+      this.inFence = !this.inFence
+      return `${ANSI.dim}${line}${ANSI.reset}`
+    }
+    if (this.inFence) return line
+
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line)
+    if (heading) return `${ANSI.bold}${heading[2]}${ANSI.reset}`
+
+    const list = /^(\s*)([-*]|\d+\.)\s+(.+)$/.exec(line)
+    if (list) {
+      return `${list[1]}${ANSI.cyan}${list[2]}${ANSI.reset} ${this.inline(list[3])}`
+    }
+    return this.inline(line)
+  }
+
+  private inline(line: string): string {
+    return line
+      .replace(/`([^`]+)`/g, `${ANSI.cyan}$1${ANSI.reset}`)
+      .replace(/\*\*([^*]+)\*\*/g, `${ANSI.bold}$1${ANSI.reset}`)
+  }
+}
+
+function createSpinner(stderr: Writable, intervalMs: number) {
+  const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+  let timer: NodeJS.Timeout | undefined
+  let index = 0
+
+  const stop = () => {
+    if (!timer) return
+    clearInterval(timer)
+    timer = undefined
+    stderr.write(ANSI.clearLine)
+  }
+
+  const start = () => {
+    if (timer) return
+    stderr.write(`${ANSI.dim}${frames[index]} thinking${ANSI.reset}`)
+    timer = setInterval(() => {
+      index = (index + 1) % frames.length
+      stderr.write(
+        `${ANSI.clearLine}${ANSI.dim}${frames[index]} thinking${ANSI.reset}`,
+      )
+    }, intervalMs)
+    timer.unref()
+  }
+
+  return { start, stop }
+}
+
+export function createTtyRenderer(
+  options: RendererOptions,
+): OutputRenderer {
+  const markdown = new MarkdownStream((text) => {
+    options.stdout.write(text)
+  })
+  const spinner = createSpinner(
+    options.stderr,
+    options.spinnerIntervalMs ?? 80,
+  )
+  spinner.start()
+
+  return {
+    onEvent(event) {
+      switch (event.type) {
+        case 'text_delta':
+          spinner.stop()
+          markdown.push(terminalText(event.text))
+          return
+        case 'tool_start':
+          spinner.stop()
+          markdown.flush()
+          options.stderr.write(
+            `\n${ANSI.dim}tool> ${event.name} ${oneLine(event.input)}${ANSI.reset}\n`,
+          )
+          return
+        case 'tool_end': {
+          spinner.stop()
+          const color = event.result.isError ? ANSI.red : ANSI.green
+          options.stderr.write(
+            `${color}${toolSummary(event, options.columns)}${ANSI.reset}\n`,
+          )
+          const diff = diffFrom(event.result.details)
+          if (diff) options.stdout.write(`${diff}\n`)
+          if (options.verbose && !diff) {
+            options.stdout.write(
+              `${terminalText(event.result.content)}\n`,
+            )
+          }
+          spinner.start()
+          return
+        }
+        case 'model_retry':
+          spinner.stop()
+          options.stderr.write(
+            `${ANSI.yellow}retry> attempt ${event.attempt} in ${event.delayMs}ms${ANSI.reset}\n`,
+          )
+          spinner.start()
+          return
+        case 'context_usage':
+          return
+        case 'compaction_start':
+          spinner.stop()
+          options.stderr.write(`${ANSI.dim}context> compacting${ANSI.reset}\n`)
+          return
+        case 'compaction_end':
+          options.stderr.write(
+            `${ANSI.dim}context> ${event.beforeTokens} → ${event.afterTokens} tokens${ANSI.reset}\n`,
+          )
+          spinner.start()
+          return
+        case 'run_end':
+          spinner.stop()
+          markdown.flush()
+          options.stderr.write(
+            `\n${ANSI.dim}${event.reason} · ${event.usageDelta.inputTokens} in / ${event.usageDelta.outputTokens} out${ANSI.reset}\n`,
+          )
+          if (event.error) {
+            options.stderr.write(
+              `${ANSI.red}error> ${terminalText(`${event.error.code}: ${event.error.message}`)}${ANSI.reset}\n`,
+            )
+          }
+      }
+    },
+    close() {
+      spinner.stop()
+      markdown.flush()
+    },
+  }
+}
+
+export function createPlainRenderer(
+  options: RendererOptions,
+): OutputRenderer {
+  let textStarted = false
+
+  return {
+    onEvent(event) {
+      switch (event.type) {
+        case 'text_delta':
+          options.stdout.write(terminalText(event.text))
+          textStarted = true
+          return
+        case 'tool_start':
+          options.stdout.write(
+            `${textStarted ? '\n' : ''}tool_start> ${event.name} ${oneLine(event.input)}\n`,
+          )
+          textStarted = false
+          return
+        case 'tool_end':
+          options.stdout.write(
+            `tool_end> ${toolSummary(event, Number.MAX_SAFE_INTEGER)}\n`,
+          )
+          if (options.verbose) {
+            options.stdout.write(
+              `${terminalText(event.result.content)}\n`,
+            )
+          }
+          return
+        case 'model_retry':
+          options.stdout.write(
+            `model_retry> attempt=${event.attempt} delay_ms=${event.delayMs}\n`,
+          )
+          return
+        case 'context_usage':
+          return
+        case 'compaction_start':
+          options.stdout.write('compaction_start>\n')
+          return
+        case 'compaction_end':
+          options.stdout.write(
+            `compaction_end> before=${event.beforeTokens} after=${event.afterTokens}\n`,
+          )
+          return
+        case 'run_end':
+          options.stdout.write(
+            `${textStarted ? '\n' : ''}run_end> reason=${event.reason} input=${event.usageDelta.inputTokens} output=${event.usageDelta.outputTokens}${event.error ? ` error=${JSON.stringify(event.error)}` : ''}\n`,
+          )
+          textStarted = false
+      }
+    },
+    close() {},
+  }
+}
+
+export function createSafeRenderer(
+  options: RendererOptions,
+  createPrimary: (options: RendererOptions) => OutputRenderer =
+    createTtyRenderer,
+): OutputRenderer {
+  const fallback = createPlainRenderer({
+    ...options,
+    stdoutIsTTY: false,
+  })
+  let current = fallback
+  let degraded = !options.stdoutIsTTY
+
+  const report = (error: unknown) => {
+    try {
+      const message = terminalText(
+        error instanceof Error ? error.message : String(error),
+      )
+      options.stderr.write(
+        `renderer_error> ${message}; using plain output\n`,
+      )
+    } catch {}
+  }
+
+  if (options.stdoutIsTTY) {
+    try {
+      current = createPrimary(options)
+    } catch (error) {
+      degraded = true
+      report(error)
+    }
+  }
+
+  const degrade = (error: unknown) => {
+    if (degraded) return
+    degraded = true
+    try {
+      current.close()
+    } catch {}
+    current = fallback
+    report(error)
+  }
+
+  return {
+    onEvent(event) {
+      try {
+        current.onEvent(event)
+      } catch (error) {
+        degrade(error)
+        // primary 可能已经写出这个 event 的前半段；不重放，避免重复。
+        // 从下一事件开始由 plain renderer 接管。
+      }
+    },
+    close() {
+      try {
+        current.close()
+      } catch (error) {
+        degrade(error)
+      }
+    },
+  }
+}
+```
+
+`compaction_start` / `compaction_end` 已经在第 12 章加进了 `AgentEvent`。如果你实际 checkpoint 里的字段名不一样，以真实的事件类型为准，同步改这里，不要新建意思相近的事件。
+
+新建 `src/terminal-approval.ts`。它和 renderer 之间没有 import 关系：
+
+```ts title="src/terminal-approval.ts"
+import type { Interface } from 'node:readline/promises'
+import type { Writable } from 'node:stream'
+import { stripVTControlCharacters } from 'node:util'
+import type {
+  BeforeToolCallResult,
+  ToolCallContext,
+} from './agent.js'
+import type { ExecutionEnv } from './env.js'
+import {
+  approvalKey,
+  type ApprovalChoice,
+  type ApprovalRequest,
+} from './permission.js'
+
+export type NonInteractiveApprovalPolicy =
+  | 'deny'
+  | 'allow_all_recorded'
+
+export type ApprovalRecord = {
+  key: string
+  description: string
+  decision: ApprovalChoice
+  source:
+    | 'terminal'
+    | 'session_cache'
+    | 'non_interactive'
+    | 'input_error'
+  at: string
+}
+
+export type TerminalApprovalOptions = {
+  env: ExecutionEnv
+  rl: Interface
+  stderr: Writable
+  stdinIsTTY: boolean
+  allowedForSession: Set<string>
+  nonInteractivePolicy?: NonInteractiveApprovalPolicy
+  records?: ApprovalRecord[]
+  now?: () => Date
+}
+
+function promptText(value: string): string {
+  return stripVTControlCharacters(value)
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function finishDecision(
+  options: TerminalApprovalOptions,
+  request: ApprovalRequest,
+  key: string,
+  decision: ApprovalChoice,
+  source: ApprovalRecord['source'],
+): BeforeToolCallResult {
+  options.records?.push({
+    key,
+    description: request.description,
+    decision,
+    source,
+    at: (options.now?.() ?? new Date()).toISOString(),
+  })
+
+  if (decision !== 'deny') {
+    return { action: 'continue' }
+  }
+
+  const reason = source === 'input_error'
+    ? `Permission denied because approval input failed for ${request.description}.`
+    : source === 'non_interactive'
+      ? `Permission denied by non-interactive policy for ${request.description}.`
+      : `User denied permission for ${request.description}. Do not repeat the same tool call; explain the constraint and choose a safer alternative.`
+
+  return { action: 'block', reason }
+}
+
+export async function applyTerminalApproval(
+  context: ToolCallContext,
+  signal: AbortSignal,
+  options: TerminalApprovalOptions,
+): Promise<BeforeToolCallResult> {
+  signal.throwIfAborted()
+
+  const request = context.approval
+  if (!request) {
+    return { action: 'continue' }
+  }
+  const key = approvalKey(request.scope, options.env)
+
+  if (options.allowedForSession.has(key)) {
+    return finishDecision(
+      options,
+      request,
+      key,
+      'session',
+      'session_cache',
+    )
+  }
+
+  if (!options.stdinIsTTY) {
+    const decision =
+      options.nonInteractivePolicy === 'allow_all_recorded'
+        ? 'once'
+        : 'deny'
+    return finishDecision(
+      options,
+      request,
+      key,
+      decision,
+      'non_interactive',
+    )
+  }
+
+  try {
+    const description = promptText(request.description)
+    options.stderr.write(
+      `Allow ${description}? [y]es / [a]lways / [N]o: `,
+    )
+    const answer = (
+      await options.rl.question('', { signal })
+    ).trim().toLowerCase()
+    const decision: ApprovalChoice =
+      answer === 'y' || answer === 'yes'
+        ? 'once'
+        : answer === 'a' || answer === 'always'
+          ? 'session'
+          : 'deny'
+
+    if (decision === 'session') {
+      options.allowedForSession.add(key)
+    }
+
+    return finishDecision(
+      options,
+      request,
+      key,
+      decision,
+      'terminal',
+    )
+  } catch (error) {
+    if (signal.aborted) throw error
+    const message = promptText(
+      error instanceof Error ? error.message : String(error),
+    )
+    options.stderr.write(
+      `approval_error> ${message}; denied\n`,
+    )
+    return finishDecision(
+      options,
+      request,
+      key,
+      'deny',
+      'input_error',
+    )
+  }
+}
+```
+
+这里沿用第 08 章的显式生命周期：
+
+- `applyTerminalApproval` 每次处理一个 context，不返回另一个函数。
+- Set、记录数组、TTY 状态和 readline，都由调用方放进 `TerminalApprovalOptions`。
+- CLI 只写一层很薄的 `beforeToolCall` 适配，把本次的 context、signal 和这份显式状态一起传进去。
+
+`allow_all_recorded` 只给下一章受控 fixture 里的非交互 eval 用，普通 CLI 默认不开。
+
+即使 renderer 已经降级，审批仍然会单独读取输入。审批读取失败只会拒绝，不会把“显示坏了”理解成“允许执行”。
+
+帮助文本只描述下面 switch 里真正装配了的命令。新建 `src/help.ts`：
+
+```ts title="src/help.ts"
+const SLASH_COMMANDS = [
+  ['/help', 'Show this help.'],
+  ['/plan [off]', 'Enter planning, or leave it with /plan off.'],
+  ['/cost', 'Show cumulative token usage and estimated cost.'],
+  ['/context', 'Show current context watermark and tool definition size.'],
+  ['/compact', 'Compact the current conversation now.'],
+  ['/resume <file>', 'Resume a saved JSONL Session.'],
+  ['/skill <path>', 'Load one trusted Skill into this Session.'],
+  ['/exit', 'Exit the CLI between prompts.'],
+] as const
+
+export function formatHelp(): string {
+  return [
+    'Usage: byoaa [--verbose] [--help]',
+    '',
+    'Slash commands:',
+    ...SLASH_COMMANDS.map(
+      ([command, description]) =>
+        `  ${command.padEnd(18)} ${description}`,
+    ),
+  ].join('\n')
+}
+```
+
+修改 `src/cli.ts`，分两步：
+
+1. 把第 19 章写在每个 prompt 里的 `parentTools` 代码块，抽成一个接收 run draft 的函数 `createParentTools(draft)`。
+2. 让命令 switch 和普通 prompt 共用它。
+
+```ts title="src/cli.ts"
+import type { Writable } from 'node:stream'
+import type { BeforeToolCall } from './agent.js'
+import { compactMessages } from './compaction.js'
+import { truncateToolCallResult } from './context.js'
+import { formatHelp } from './help.js'
+import { createSafeRenderer } from './renderer.js'
+import {
+  appendSessionSnapshot,
+  createSessionDraft,
+  loadSessionSnapshot,
+  type SessionDraft,
+  type SessionState,
+} from './session.js'
+import { loadSkill } from './skills.js'
+import { createReadOnlyTools, createTaskTool } from './task-tool.js'
+import {
+  applyTerminalApproval,
+  type TerminalApprovalOptions,
+} from './terminal-approval.js'
+import { createTodoWriteTool, tools } from './tools.js'
+import { readRootTask } from './compaction.js'
+import { createPlanTools, planCommandState, planCommandStatus, planModeNotice, withPlanMode, type AskPlan } from './plan-mode.js'
+import { emptyUsage, estimateCostUsd, mergeUsage } from './usage.js'
+
+const verbose = process.argv.includes('--verbose')
+
+// stdout 指向管道时是异步写；process.exit 不排空缓冲区，帮助文本会被截断。
+function writeAll(stream: Writable, text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    stream.write(text, (error) => error ? reject(error) : resolve())
+  })
+}
+
+// 能不能重画看 isTTY，能不能上色还要看这几个既成约定。
+function shouldUseAnsi(stream: { isTTY?: boolean }): boolean {
+  const env = process.env
+  if (env.NO_COLOR !== undefined && env.NO_COLOR !== '') return false
+  if (env.TERM === 'dumb') return false
+  if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0') return true
+  return stream.isTTY === true
+}
+
+if (process.argv.includes('--help')) {
+  await writeAll(process.stdout, `${formatHelp()}\n`)
+  process.exit(0)
+}
+
+const allowedForSession = new Set<string>()
+const terminalApproval: TerminalApprovalOptions = {
+  env: nodeEnv,
+  rl,
+  stderr: process.stderr,
+  stdinIsTTY: process.stdin.isTTY === true,
+  allowedForSession,
+  // 普通 CLI 不配置非交互自动批准；stdin 非 TTY 时 fail closed。
+}
+
+const beforeToolCall: BeforeToolCall = (context, signal) =>
+  applyTerminalApproval(
+    context,
+    signal,
+    terminalApproval,
+  )
+
+// 方案确认属于控制路径，不交给可能失败降级的 renderer。
+const askPlan: AskPlan = async (plan, signal) => {
+  signal.throwIfAborted()
+  if (!process.stdin.isTTY) return false
+  const visible = plan.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+  const answer = (await rl.question(
+    `\nProposed plan:\n${visible}\nApprove this plan? [y/N] `, { signal },
+  )).trim().toLowerCase()
+  return answer === 'y' || answer === 'yes'
+}
+
+const COMPACTION = {
+  contextWindow: 200_000,
+  reserveTokens: 24_000,
+  keepRecentTokens: 16_000,
+  summaryMaxTokens: 2_048,
+} as const
+
+// 第 19 章的局部 parentTools block 在这里第一次抽成 helper；普通 prompt
+// 和 /context 共用，避免帮助命令统计另一张工具表。
+const readOnlyTools = createReadOnlyTools(tools)
+function createParentTools(draft: SessionDraft) {
+  const taskTool = createTaskTool({
+    callModel,
+    countInputTokens: countInputTokensAnthropic,
+    readOnlyTools,
+    afterToolCall: truncateToolCallResult,
+    maxTurns: 6,
+    maxTasks: 2,
+    onTaskEvent: renderTaskEvent,
+  })
+  const local = [
+    ...tools,
+    createTodoWriteTool(draft),
+    ...createPlanTools(draft, askPlan),
+    taskTool,
+  ]
+  return { local, all: [...local, ...mcp.tools] }
+}
+
+let sessionFile = SESSION_FILE
+let exitRequested = false
+
+class SessionCommitError extends Error {}
+
+async function commitSession(next: SessionState): Promise<void> {
+  try {
+    await appendSessionSnapshot(
+      sessionFile,
+      nodeEnv.cwd,
+      next,
+    )
+  } catch (cause) {
+    throw new SessionCommitError(
+      'Session save outcome is unknown; stopping before another command.',
+      { cause },
+    )
+  }
+  session = next
+}
+
+// readline loop 内，普通 prompt 分支之前：
+if (line.startsWith('/')) {
+  const [command, ...parts] = line.split(/\s+/)
+  const argument = parts.join(' ')
+  try {
+    switch (command) {
+    case '/plan':
+      await commitSession(planCommandState(session, argument))
+      process.stdout.write(`${planCommandStatus(session.planMode)}\n`)
+      break
+    case '/help':
+      process.stdout.write(`${formatHelp()}\n`)
+      break
+    case '/cost':
+      process.stdout.write(
+        `usage> ${JSON.stringify(session.usageTotals)}\n` +
+        `cost> $${estimateCostUsd(session.usageTotals).toFixed(6)}\n`,
+      )
+      break
+    case '/context': {
+      const parentTools = createParentTools(
+        createSessionDraft(session),
+      )
+      const signal = new AbortController().signal
+      const system = buildSystemPrompt()
+      const nextSnapshot = await readContextSnapshot(
+        nodeEnv, readRuntimeInfo(), signal, session.todos,
+      )
+      const updates = contextUpdateBlocks(
+        contextSnapshot, nextSnapshot,
+      )
+      // /context 只构造候选请求，不提交消息，也不推进 contextSnapshot。
+      // 显示的是尚未包含新任务文字的估算。
+      const request = {
+        messages: [
+          ...session.messages,
+          ...(updates.length === 0
+            ? []
+            : [{ role: 'user' as const, content: updates }]),
+          ...(planModeNotice(session.planMode) === ''
+            ? []
+            : [{ role: 'user' as const, content: planModeNotice(session.planMode) }]),
+        ],
+        system,
+        signal,
+      }
+      const [localTokens, allTokens] = await Promise.all([
+        countInputTokensAnthropic({
+          ...request,
+          tools: parentTools.local.map((tool) => tool.definition),
+        }),
+        countInputTokensAnthropic({
+          ...request,
+          tools: parentTools.all.map((tool) => tool.definition),
+        }),
+      ])
+      process.stdout.write(
+        `context> ${allTokens} estimated input tokens; ` +
+        `${Math.max(0, allTokens - localTokens)} from MCP definitions\n`,
+      )
+      break
+    }
+    case '/compact': {
+      const rootTaskIndex = session.messages.findLastIndex((message) =>
+        readRootTask(message) !== undefined,
+      )
+      const rootTask = readRootTask(session.messages[rootTaskIndex])
+      if (rootTask === undefined) {
+        throw new Error('No root user prompt is available to compact')
+      }
+      let summaryUsageDelta = emptyUsage()
+      let compacted
+      const compactSnapshot = await readContextSnapshot(
+        nodeEnv,
+        readRuntimeInfo(),
+        new AbortController().signal,
+        session.todos,
+      )
+      try {
+        compacted = await compactMessages({
+          messages: session.messages,
+          rootTask,
+          rootTaskIndex,
+          callModel,
+          signal: new AbortController().signal,
+          keepRecentTokens: COMPACTION.keepRecentTokens,
+          summaryMaxTokens: COMPACTION.summaryMaxTokens,
+          system: buildSystemPrompt(),
+          tools: createParentTools(createSessionDraft(session)).all.map((t) => t.definition),
+          pinned: [
+            {
+              role: 'user',
+              content: contextUpdateBlocks(
+                undefined,
+                compactSnapshot,
+              ),
+            },
+            ...skillMessages(session.skills),
+          ],
+          onUsageDelta: (usageDelta) => {
+            summaryUsageDelta = mergeUsage(
+              summaryUsageDelta,
+              usageDelta,
+            )
+          },
+        })
+      } catch (error) {
+        // summary 请求只要结算就必须入账，即使 summary 不完整而没有改 messages。
+        const charged: SessionState = {
+          ...session,
+          usageTotals: mergeUsage(
+            session.usageTotals,
+            summaryUsageDelta,
+          ),
+        }
+        await commitSession(charged)
+        throw error
+      }
+      const next: SessionState = {
+        ...session,
+        messages: compacted.messages,
+        usageTotals: mergeUsage(
+          session.usageTotals,
+          summaryUsageDelta,
+        ),
+      }
+      await commitSession(next)
+      contextSnapshot = compactSnapshot
+      process.stdout.write('compact> session compacted and saved\n')
+      break
+    }
+    case '/resume': {
+      if (argument === '') throw new Error('Usage: /resume <file>')
+      const candidateFile = nodeEnv.absolutePath(argument)
+      const loaded = await loadSessionSnapshot(
+        candidateFile,
+        nodeEnv.cwd,
+        { allowCwdMismatch: true },
+      )
+      if (loaded.snapshot.cwd !== nodeEnv.cwd) {
+        if (!process.stdin.isTTY) {
+          throw new Error(
+            'Cannot confirm a cross-cwd resume in non-interactive mode',
+          )
+        }
+        const answer = (await rl.question(
+          `Session was saved in ${JSON.stringify(loaded.snapshot.cwd)}; ` +
+          `continue in ${JSON.stringify(nodeEnv.cwd)}? [y/N] `,
+        )).trim().toLowerCase()
+        if (answer !== 'y' && answer !== 'yes') {
+          throw new Error('Resume cancelled because cwd differs')
+        }
+      }
+      if (loaded.warning) {
+        process.stderr.write(`resume_warning> ${loaded.warning}\n`)
+      }
+      // 校验与显式确认全部成功后，才同时切换 state / writer。
+      session = loaded.snapshot.state
+      sessionFile = candidateFile
+      contextSnapshot = undefined
+      process.stdout.write(`resume> ${candidateFile}\n`)
+      break
+    }
+    case '/skill': {
+      if (argument === '') throw new Error('Usage: /skill <path>')
+      const result = await loadSkill(
+        session.skills,
+        argument,
+        nodeEnv,
+        new AbortController().signal,
+      )
+      if (result.loaded) {
+        const loadedBody = result.skills.at(-1)!
+        const next: SessionState = {
+          ...session,
+          skills: result.skills,
+          messages: [
+            ...session.messages,
+            ...skillMessages([loadedBody]),
+          ],
+        }
+        await commitSession(next)
+      }
+      process.stdout.write(`skill> ${result.loaded ? 'loaded' : 'already loaded'}\n`)
+      break
+    }
+      case '/exit':
+        exitRequested = true
+        break
+      default:
+        process.stderr.write(`Unknown command: ${command}\n`)
+    }
+  } catch (error) {
+    if (error instanceof SessionCommitError) throw error
+    process.stderr.write(
+      `command_error> ${error instanceof Error ? error.message : String(error)}\n`,
+    )
+  }
+  if (exitRequested) break
+  continue
+}
+
+// 读到一个普通 prompt 后、调用 runAgent 前创建；因此等待用户输入时
+// spinner 不会空转，每个 run 也有独立显示生命周期。
+const renderer = createSafeRenderer({
+  stdout: process.stdout,
+  stderr: process.stderr,
+  stdoutIsTTY: shouldUseAnsi(process.stdout),
+  columns: process.stdout.columns ?? 80,
+  verbose,
+})
+const draft = createSessionDraft(session)
+const system = buildSystemPrompt()
+const nextSnapshot = await readContextSnapshot(
+  nodeEnv,
+  readRuntimeInfo(),
+  controller.signal,
+  draft.todos,
+)
+const updates = contextUpdateBlocks(contextSnapshot, nextSnapshot)
+const modeNotice = planModeNotice(draft.planMode)
+try {
+  const result = await runAgent({
+    // 其余依赖保持第 19 章不变
+    // context、模式提示与 root task 分开，避免解析混合块。
+    messages: [
+      ...session.messages,
+      ...(updates.length === 0 ? [] : [{ role: 'user', content: updates }]),
+      ...(modeNotice === '' ? [] : [{ role: 'user', content: modeNotice }]),
+      { role: 'user', content: line },
+    ],
+    rootTask: line,
+    system,
+    tools: createParentTools(draft).all,
+    onEvent: renderer.onEvent,
+    beforeToolCall: withPlanMode(draft, beforeToolCall),
+    afterToolCall: truncateToolCallResult,
+    pinned: [
+      {
+        role: 'user',
+        content: contextUpdateBlocks(undefined, nextSnapshot),
+      },
+      ...skillMessages(session.skills),
+    ],
+  })
+  const next: SessionState = {
+    messages: result.messages,
+    usageTotals: mergeUsage(
+      session.usageTotals,
+      result.usageDelta,
+    ),
+    todos: draft.todos,
+    planMode: draft.planMode,
+    skills: session.skills,
+  }
+  await commitSession(next)
+  contextSnapshot = nextSnapshot
+} finally {
+  renderer.close()
+}
+```
+
+## 自动化测试与真实验收
+
+新建 `src/renderer.test.ts`，先守住非 TTY 和 partial 这两条边界：
+
+```ts title="src/renderer.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { Writable } from 'node:stream'
+import {
+  createPlainRenderer,
+  createSafeRenderer,
+} from './renderer.js'
+
+function sink() {
+  let value = ''
+  return {
+    stream: new Writable({
+      write(chunk, _encoding, callback) {
+        value += chunk.toString()
+        callback()
+      },
+    }),
+    read: () => value,
+  }
+}
+
+test('plain output contains no ANSI and keeps a stable event order', () => {
+  const stdout = sink()
+  const stderr = sink()
+  const renderer = createPlainRenderer({
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    stdoutIsTTY: false,
+    columns: 80,
+    verbose: false,
+  })
+
+  renderer.onEvent({
+    type: 'text_delta',
+    text: '\u001b[31m完\r\u0007成\u001b[0m',
+  })
+  renderer.onEvent({
+    type: 'tool_start', id: '1', name: 'read_file', input: { path: 'a.ts' },
+  })
+  renderer.onEvent({
+    type: 'tool_end', id: '1', name: 'read_file',
+    result: { isError: false, content: 'line one\nline two' },
+  })
+
+  assert.doesNotMatch(stdout.read(), /\u001b\[/)
+  assert.equal(
+    stdout.read(),
+    '完成\ntool_start> read_file {"path":"a.ts"}\n' +
+      'tool_end> read_file done: line one line two\n',
+  )
+})
+
+test('safe renderer falls back without throwing into runAgent', () => {
+  const stdout = sink()
+  const stderr = sink()
+  const renderer = createSafeRenderer({
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    stdoutIsTTY: true,
+    columns: 80,
+    verbose: false,
+    spinnerIntervalMs: 60_000,
+  }, () => ({
+    onEvent() {
+      throw new Error('broken display')
+    },
+    close() {},
+  }))
+
+  assert.doesNotThrow(() => {
+    renderer.onEvent({ type: 'text_delta', text: 'still running' })
+  })
+  renderer.onEvent({ type: 'text_delta', text: 'next event' })
+  renderer.close()
+  assert.match(stderr.read(), /renderer_error|broken display/)
+  assert.equal(stdout.read(), 'next event')
+})
+
+test('safe renderer also survives primary construction failure', () => {
+  const stdout = sink()
+  const stderr = sink()
+  const renderer = createSafeRenderer({
+    stdout: stdout.stream,
+    stderr: stderr.stream,
+    stdoutIsTTY: true,
+    columns: 80,
+    verbose: false,
+  }, () => {
+    throw new Error('cannot initialize TTY renderer')
+  })
+
+  renderer.onEvent({ type: 'text_delta', text: 'plain from first event' })
+  renderer.close()
+  assert.equal(stdout.read(), 'plain from first event')
+  assert.match(stderr.read(), /cannot initialize TTY renderer/)
+})
+```
+
+真实实现时，Writable 的异步 `error` 事件也要由输出的负责方（owner）捕获。上面的同步边界测试，用来证明 renderer 失败不会冒到 `runAgent` 里。
+
+出错的那个事件可能已经写出了一部分。所以 safe wrapper 明确采用 at-most-once（最多处理一次）：记录诊断后不重放，从下一个事件开始交给 plain renderer。
+
+再给 `MarkdownStream` 暴露一个仅测试用构造或通过 TTY renderer 喂入 ``"```ts\nconst"`` 与 `" x = 1\n```"` 两段，断言前一段不重画旧行、最终围栏闭合。
+
+新建 `src/terminal-approval.test.ts`，至少覆盖：
+
+- `stdoutIsTTY=false`、`stdinIsTTY=true` 时仍调用 `question`，说明输出重定向不等于无人审批。
+- `stdinIsTTY=false` 且未配置 policy 时记录 `deny`。
+- `question` 抛错时记录 `input_error + deny`。
+- signal 已取消时抛出 Abort，不伪装成普通拒绝。
+- approval description 中的 ANSI / 换行不会改写提示行，记录里仍保留原始描述供审计。
+- 只有显式 `allow_all_recorded` 才能在非交互模式返回 `true`，并留下完整记录。
+
+命令集成测试还要覆盖三条状态边界：
+
+- `/resume` 遇到不同的 cwd：在 TTY 下回答 `no`，保持原 Session；回答 `yes`，才一起原子切换 state 和 writer。
+- 非 TTY 下：永远拒绝。
+- `/compact` 或 `/skill` 的 append / fsync 出故障：必须抛出 `SessionCommitError`，结束 CLI。不能打印一条错误后，继续接受下一条命令。
+
+renderer 这边也要有一条对抗用例：
+
+1. 让 `tool_end` 的 `result.content` 带上 `\u001b[2K\r` 和 `\u001b[1A`。
+2. 断言 TTY 和 plain 两条路径写出的字节里，都没有这些控制符。
+3. 断言被删掉的部分不会改变后面各行的位置。
+
+`shouldUseAnsi` 也要有用例：在 `NO_COLOR=1` 和 `TERM=dumb` 下，即使 `isTTY` 为真，也返回 `false`。
+
+运行：
+
+```bash
+npm test
+npm run typecheck
+```
+
+真实验收用同一条任务，它会产生 markdown、Edit diff 和很长的工具结果：
+
+```bash
+byoaa
+byoaa --verbose
+byoaa --help
+byoaa --verbose 2>&1 | tee /tmp/byoaa-plain.log
+```
+
+检查普通终端里的工具摘要和代码块，再确认重定向日志里没有 ANSI 转义序列。参考实现的 `renderer.test.ts` 和 `terminal.test.ts` 还覆盖了写入失败时的降级，以及审批读取失败后工具不会执行。
+
+## 章末修正：只读命令不能偷偷推进会话状态
+
+`/context` 可以读取候选的 `ContextSnapshot`，用来估算下一次请求。但它不能提交消息，也不能更新 diff 的基准。
+
+`/compact` 则必须把读到的当前快照和压缩结果一起提交。
+
+对应的知识点是：查询、预览和提交，即使用的是同一个构造函数，也要区分“有没有推进状态的权限”。

@@ -1,0 +1,57 @@
+---
+title: '23 · 发布与诚实边界'
+description: '检查 npm 安装包的文件范围，在干净环境安装并运行无密钥的 CLI 冒烟测试。'
+---
+
+开发时用 `npm run dev` 可以直接跑 TypeScript。安装后的用户只有一个 tarball 和一条 `byoaa` 命令。测试要从这两个入口各走一遍，才能发现构建漏文件、全局命令打不开和运行依赖缺失的问题。
+
+## 声明安装入口
+
+参考实现把 TypeScript 编译到 `dist/`，保留 CLI 的 shebang，并在 `code/package.json` 里声明下面这些字段：
+
+```json
+{
+  "type": "module",
+  "bin": { "byoaa": "./dist/cli.js" },
+  "files": ["dist/", "README.md", "LICENSE"],
+  "engines": { "node": ">=22" },
+  "os": ["darwin", "linux"]
+}
+```
+
+`bin` 告诉 npm 全局安装后要提供什么命令。`files` 控制 tarball 应该包含的范围。构建用的 TypeScript、测试和评测 fixture 留在源码仓库，运行中的会话和配置留在用户自己的工作目录。
+
+## 验证实际的 tarball
+
+在[参考实现](https://github.com/haoofun/build-your-own-ai-agent/tree/cli-reference-v1.0.0/code)的 `code/` 目录运行：
+
+```bash
+npm ci
+npm run verify
+npm run pack:check
+npm pack --ignore-scripts
+```
+
+`verify` 依次跑类型检查、测试和构建。`pack:check` 读取 npm 的 dry-run 文件清单，核对路径和体积。`npm pack --ignore-scripts` 把前面已经检查过的构建结果打包。
+
+然后在干净的 Node 22 容器中安装同一个 tarball：
+
+```bash
+docker build -f Dockerfile.release-smoke -t byoaa-smoke .
+docker run --rm --network=none byoaa-smoke
+```
+
+构建阶段安装公开的 npm 依赖。运行阶段断网，由脚本化模型请求读取容器内的测试文件，真实的 agent loop 执行 `read_file`，最后输出 `BYOAA_OFFLINE_SMOKE_OK`。这条路径同时验证安装、命令入口和工具执行。
+
+## 真实模型单独验收
+
+真模型冒烟测试使用生成的样例数据，有调用费用。它检查模型、API 路径和实际工具调用；调用可能受采样、网络和限流影响。想复跑，可用 Node 24 安装外部 MCP 测试 server，再执行：
+
+```bash
+npm ci --prefix acceptance
+npm run smoke:live
+```
+
+这里需要配置 `ANTHROPIC_API_KEY`，测试记录保存在本地。第 22 章的对照实验展示了在强制压缩的条件下出现的失败，单次冒烟通过和任务通过率各有自己的验收范围。
+
+当前参考实现可从源码打包和安装。npm registry 发布是单独的步骤。
