@@ -12,3 +12,19 @@ spike/.playwright-mcp/
 
 # Impeccable 设计技能的本地评审快照（工具产物，非项目内容单源）
 .impeccable/
+# Local planning and generated verification output
+/.claude/
+/.vscode/
+/INTERVIEW.md
+/CLAUDE.md
+/OUTLINE.md
+/PRODUCT.md
+/DESIGN.md
+/WRITING.md
+/SPIKE-NOTES.md
+/AGENT-ARCHITECTURE.md
+/code/evidence/
+/code/eval/runs/
+/code/.byoaa/
+/code/.byoaa-mcp.json
+/code/*.tgz
