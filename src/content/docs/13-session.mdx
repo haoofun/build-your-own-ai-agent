@@ -1,0 +1,946 @@
+---
+title: '13 · 线性 Session：完整快照、cwd 与损坏尾行恢复'
+description: '每次 prompt settle 后追加带 cwd、savedAt 的完整快照，只从半写尾行退回上一份'
+---
+
+到第 12 章结束，需要跨 prompt 延续的状态已经定型了，一共两样：
+
+- `messages`：可能被 compaction 改写过。
+- 累计 usage：包含主请求和 summary 调用的用量。
+
+现在才值得把它们保存到磁盘。
+
+## 能力边界与控制流
+
+```text
+CLI start
+  → 读取最后一条物理记录
+  → 半写尾行：退回上一条，并显示 warning
+  → 完整 JSON：校验 cwd / state；不合法就失败
+  → SessionState { messages, usageTotals }
+
+prompt
+  → runAgent returns settled RunResult
+  → next = result.messages + merge(usageTotals, usageDelta)
+  → append SessionSnapshot { cwd, savedAt, state: next }
+  → fsync
+  → 保存成功后才替换当前 SessionState
+
+cwd 不一致 → 拒绝静默继续；第 20 章的显式 /resume 才能询问确认
+```
+
+本章只承诺一件事：**半写尾行恢复**。也就是文件最后一行没写完时，能退回上一份。它不会从尾部往前找任何还能用的旧状态，更不支持 run 中途崩溃后续跑。
+
+保存方式有三个要点：
+
+1. 用 append-only（只追加、不改旧内容）的文件。这样不用每轮重写唯一的一份 JSON 文件。
+2. 每行存一份完整快照。
+3. 恢复时不重放工具调用，也不重放 compaction。
+
+代价是磁盘上有冗余。对单用户的教学 CLI 来说，会话不大，这比一套 event replay（重放事件来重建状态）的协议更好解释。
+
+这个限制必须说精确：
+
+- 最后一条非空的物理记录，如果连 JSON 都没写完，可以判定是追加被中断了。这时退回上一条，并给出警告。
+- 如果最后一条是完整的 JSON，但字段非法，或者消息配对坏了，loader（读取逻辑）必须报错失败。
+
+为什么不能静默跳过第二种记录？因为那样会把损坏伪装成“恢复成功”，还可能把用户带回很久以前的状态。
+
+快照的 envelope（外层包装）还保存了创建它时的 `cwd`。模型上下文里的文件路径、Bash 命令和审批范围，都是按这个目录来理解的。把 A 项目的 Session 静默拿到 B 项目接着执行，不是普通的恢复，而是改变了工具的含义。
+
+所以默认启动时要求 `snapshot.cwd === env.cwd`。到第 20 章允许用户选择任意文件时，才加一次显式确认。确认改变的只是“接不接受这份快照”，不会改写它记录的来源目录。
+
+有些东西不恢复：
+
+- 权限的 “always allow” handler 仍然由 CLI 进程里的闭包持有，不进 `SessionState`。进程重启后，必须重新授权。
+- 恢复的是对话和账本，不是磁盘。已经写过的文件、执行过的命令和其他外部副作用，都不会回滚。
+
+### 未知内容块的降级等级
+
+反序列化必须拒绝不认识的内容块，这一点没有争议。如果把一个陌生的块用 `as` 断言塞进下一次 API 请求，就等于让磁盘上的一份旧数据决定请求合不合法。
+
+有争议的是**拒绝到什么程度**。遇到一个不认识的块，有三种做法：
+
+1. 拒绝整份快照并停止恢复；
+2. 只拒绝那一条消息，其余照常恢复；
+3. 保留，但标记为不可解释。
+
+本章选第一种，也就是最严格的一种。但“拒绝整份快照”的意思是**报错停止**，不是偷偷去找更旧的快照。
+
+判断依据是坏数据的影响范围：
+
+- Session 是之后每一次 run 的输入。一条坏消息留在历史里，会静默污染之后所有的请求。
+- 擅自退回旧状态，同样会把数据丢失藏起来。所以只有能识别出来的半写尾行，才有资格回退。
+
+第 19 章处理 MCP 工具结果时，会对同一个问题给出相反的答案：不认识的块降级成带类型的占位文本，原始内容逐字留在 `details` 里。原因是那里一次坏结果只影响一次调用；如果整体拒绝，远程工具就没法用了。
+
+选了最严格的一档，代价是必须把“哪些块算认识”列准。少列一种，惩罚是整份历史读不回来。
+
+所以 `thinking` 和 `redacted_thinking` 必须在白名单里，**哪怕本书默认不开启 extended thinking**（原因见第 07 章）。少了它们，读者换成思考模型之后，会两头同时出问题：
+
+1. 读不回来：`parseSessionState` 返回 `undefined`，历史丢了。
+2. 存不进去：`appendSessionSnapshot` 直接抛出 `Refusing to save invalid SessionState`，新的状态也保存不了。
+
+结果是持久化功能整个失效，而且出错的地方没有任何提示指向内容块。兼容它只要十几行代码；不兼容，就是上面这个结果。
+
+还有一处值得注意：校验只是逐块做结构检查。检查通过后，消息数组原样沿用，不做任何重建。
+
+`signature` 和 `data` 能一字不差地回到 API，正是因为**没有任何代码碰过它们**。这和第 07 章 loop 整块搬运 `message.content` 是同一个道理。这类凭证的正确处理方式永远是原样搬运，而不是重新拼装。
+
+另外，这里的 `messages` 是下一次模型请求的上下文。它不是完整的 UI transcript（界面记录），不包含 spinner、审批按钮和终端日志。
+
+## 完整代码增量
+
+新建 `src/session.ts`。反序列化不直接用 `as SessionState`，而是做三件事：
+
+1. 只挑出认识的字段。
+2. 校验数字都是非负的安全整数。
+3. 检查 tool use 和 tool result 没有落单的。
+
+这样即使以后的 JSON 行里多出字段，也不会把权限记忆偷偷恢复进运行时：
+
+```ts title="src/session.ts"
+import type Anthropic from '@anthropic-ai/sdk'
+import {
+  chmod,
+  mkdir,
+  open,
+  readFile,
+} from 'node:fs/promises'
+import path from 'node:path'
+import {
+  emptyUsage,
+  type Usage,
+} from './usage.js'
+
+export type SessionState = {
+  messages: Anthropic.MessageParam[]
+  usageTotals: Usage
+}
+
+export type SessionSnapshot = {
+  cwd: string
+  savedAt: number
+  state: SessionState
+}
+
+export type LoadedSession = {
+  snapshot: SessionSnapshot
+  warning?: string
+}
+
+export function createSessionState(): SessionState {
+  return {
+    messages: [],
+    usageTotals: emptyUsage(),
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value)
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+}
+
+function parseUsage(value: unknown): Usage | undefined {
+  if (!isRecord(value)) return undefined
+  const keys = [
+    'inputTokens',
+    'outputTokens',
+    'cacheReadInputTokens',
+    'cacheCreationInputTokens',
+    'cacheCreation5mInputTokens',
+    'cacheCreation1hInputTokens',
+  ] as const
+  if (!keys.every((key) => isTokenCount(value[key]))) {
+    return undefined
+  }
+  return {
+    inputTokens: value.inputTokens as number,
+    outputTokens: value.outputTokens as number,
+    cacheReadInputTokens:
+      value.cacheReadInputTokens as number,
+    cacheCreationInputTokens:
+      value.cacheCreationInputTokens as number,
+    cacheCreation5mInputTokens:
+      value.cacheCreation5mInputTokens as number,
+    cacheCreation1hInputTokens:
+      value.cacheCreation1hInputTokens as number,
+  }
+}
+
+function isContentBlock(
+  value: unknown,
+  role: 'user' | 'assistant',
+): boolean {
+  if (!isRecord(value) || typeof value.type !== 'string') {
+    return false
+  }
+  if (value.type === 'text') {
+    return typeof value.text === 'string'
+  }
+  if (value.type === 'tool_use') {
+    return role === 'assistant' &&
+      typeof value.id === 'string' && value.id !== '' &&
+      typeof value.name === 'string' && value.name !== '' &&
+      isRecord(value.input)
+  }
+  if (value.type === 'tool_result') {
+    return role === 'user' &&
+      typeof value.tool_use_id === 'string' &&
+      value.tool_use_id !== '' &&
+      typeof value.content === 'string' &&
+      (
+        value.is_error === undefined ||
+        typeof value.is_error === 'boolean'
+      )
+  }
+  if (value.type === 'thinking') {
+    // signature 是模型签发的凭证。它必须逐字存回：
+    // 改一个字符或丢掉它，下一次请求就是 400。
+    return role === 'assistant' &&
+      typeof value.thinking === 'string' &&
+      typeof value.signature === 'string' &&
+      value.signature !== ''
+  }
+  if (value.type === 'redacted_thinking') {
+    // data 不透明且加密，只做存在性校验，绝不解析或改写。
+    return role === 'assistant' &&
+      typeof value.data === 'string' &&
+      value.data !== ''
+  }
+
+  // 白名单到此为止：本 agent 持久化 text / thinking /
+  // redacted_thinking / tool_use / tool_result。
+  // 未知 block 不能靠类型断言带进下一次 API 请求。
+  return false
+}
+
+function isMessage(value: unknown): value is Anthropic.MessageParam {
+  if (!isRecord(value)) return false
+  if (value.role !== 'user' && value.role !== 'assistant') {
+    return false
+  }
+  return typeof value.content === 'string' ||
+    (
+      Array.isArray(value.content) &&
+      value.content.every((block) =>
+        isContentBlock(block, value.role as 'user' | 'assistant'),
+      )
+    )
+}
+
+function toolUses(
+  message: Anthropic.MessageParam,
+): string[] {
+  if (
+    message.role !== 'assistant' ||
+    !Array.isArray(message.content)
+  ) return []
+  return message.content.flatMap((block) =>
+    block.type === 'tool_use' &&
+    typeof block.id === 'string'
+      ? [block.id]
+      : [],
+  )
+}
+
+function toolResults(
+  message: Anthropic.MessageParam,
+): string[] {
+  if (
+    message.role !== 'user' ||
+    !Array.isArray(message.content)
+  ) return []
+  return message.content.flatMap((block) =>
+    block.type === 'tool_result' &&
+    typeof block.tool_use_id === 'string'
+      ? [block.tool_use_id]
+      : [],
+  )
+}
+
+export function hasValidToolPairs(
+  messages: Anthropic.MessageParam[],
+): boolean {
+  let expected = new Set<string>()
+
+  for (const message of messages) {
+    const results = toolResults(message)
+    const resultSet = new Set(results)
+    if (resultSet.size !== results.length) return false
+
+    if (expected.size > 0) {
+      if (
+        message.role !== 'user' ||
+        resultSet.size !== expected.size ||
+        [...expected].some((id) => !resultSet.has(id))
+      ) return false
+      expected = new Set()
+    } else if (results.length > 0) {
+      return false
+    }
+
+    const uses = toolUses(message)
+    const useSet = new Set(uses)
+    if (useSet.size !== uses.length) return false
+    if (uses.length > 0) expected = useSet
+  }
+  return expected.size === 0
+}
+
+export function parseSessionState(
+  value: unknown,
+): SessionState | undefined {
+  if (!isRecord(value) || !Array.isArray(value.messages)) {
+    return undefined
+  }
+  if (!value.messages.every(isMessage)) return undefined
+  const usageTotals = parseUsage(value.usageTotals)
+  if (!usageTotals) return undefined
+
+  const messages = value.messages as Anthropic.MessageParam[]
+  if (!hasValidToolPairs(messages)) return undefined
+
+  // 重新构造，只恢复白名单字段。approvalMemory 等未知字段被丢弃。
+  return { messages, usageTotals }
+}
+
+export function parseSessionSnapshot(
+  value: unknown,
+): SessionSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('Session snapshot must be an object')
+  }
+  if ('version' in value) {
+    throw new Error('Versioned session snapshots are unsupported')
+  }
+  if (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd)) {
+    throw new Error('Session snapshot cwd must be absolute')
+  }
+  if (!isTokenCount(value.savedAt)) {
+    throw new Error('Session snapshot savedAt is invalid')
+  }
+  const state = parseSessionState(value.state)
+  if (!state) {
+    throw new Error('Session snapshot state is invalid')
+  }
+  return {
+    cwd: value.cwd,
+    savedAt: value.savedAt,
+    state,
+  }
+}
+
+export async function appendSessionSnapshot(
+  filePath: string,
+  cwd: string,
+  state: SessionState,
+): Promise<void> {
+  const parsed = parseSessionState(state)
+  if (!parsed) {
+    throw new Error('Refusing to save invalid SessionState')
+  }
+  const snapshot: SessionSnapshot = {
+    cwd,
+    savedAt: Date.now(),
+    state: parsed,
+  }
+  // 写入前也走读取侧校验，避免生成自己无法恢复的记录。
+  parseSessionSnapshot(snapshot)
+
+  const directory = path.dirname(filePath)
+  await mkdir(directory, {
+    recursive: true,
+    mode: 0o700,
+  })
+  await chmod(directory, 0o700)
+
+  const handle = await open(filePath, 'a+', 0o600)
+  try {
+    await handle.chmod(0o600)
+    const { size } = await handle.stat()
+    if (size > 0) {
+      const tail = Buffer.alloc(1)
+      await handle.read(tail, 0, 1, size - 1)
+      if (tail[0] !== 0x0a) {
+        // 前一次崩溃留下半行时，先封住那条物理记录，
+        // 避免新 JSON 与它粘成同一行。
+        await handle.appendFile('\n', 'utf8')
+      }
+    }
+    await handle.appendFile(
+      `${JSON.stringify(snapshot)}\n`,
+      'utf8',
+    )
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+export async function loadSessionSnapshot(
+  filePath: string,
+  cwd: string,
+  options: { allowCwdMismatch?: boolean } = {},
+): Promise<LoadedSession> {
+  if (!path.isAbsolute(cwd)) {
+    throw new Error('Current ExecutionEnv cwd must be absolute')
+  }
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf8')
+  } catch (error) {
+    const code = isRecord(error) ? error.code : undefined
+    if (code === 'ENOENT') {
+      return {
+        snapshot: {
+          cwd,
+          savedAt: Date.now(),
+          state: createSessionState(),
+        },
+      }
+    }
+    throw error
+  }
+
+  const lines = raw.split('\n')
+  let index = lines.length - 1
+  while (index >= 0 && lines[index]!.trim() === '') index -= 1
+  if (index < 0) {
+    throw new Error(`Session file is empty: ${filePath}`)
+  }
+
+  let value: unknown
+  let warning: string | undefined
+  try {
+    value = JSON.parse(lines[index]!)
+  } catch (error) {
+    // 只有没有换行结尾的最后一条物理记录，才符合“append 写到一半”。
+    if (raw.endsWith('\n')) throw error
+    warning = 'Ignored an incomplete final session record.'
+    index -= 1
+    while (index >= 0 && lines[index]!.trim() === '') index -= 1
+    if (index < 0) {
+      throw new Error(
+        `Session file has no snapshot before its incomplete tail: ${filePath}`,
+      )
+    }
+    // 上一条不是“另一个候选”；它若不合法就直接失败。
+    value = JSON.parse(lines[index]!)
+  }
+
+  const snapshot = parseSessionSnapshot(value)
+  if (
+    snapshot.cwd !== cwd &&
+    options.allowCwdMismatch !== true
+  ) {
+    throw new Error(
+      `Session cwd mismatch: saved=${snapshot.cwd} current=${cwd}`,
+    )
+  }
+  return { snapshot, ...(warning ? { warning } : {}) }
+}
+```
+
+`src/cli.ts` 在启动时恢复，在 prompt settle（这一轮完整结束）后追加。下面这段替换内存初始化，以及 `runAgent` 返回后的更新。审批 handler 仍然单独创建，不从 state 里读：
+
+```ts title="src/cli.ts"
+import path from 'node:path'
+import {
+  appendSessionSnapshot,
+  loadSessionSnapshot,
+} from './session.js'
+
+const SESSION_FILE = path.join(
+  nodeEnv.cwd,
+  '.byoaa',
+  'session.jsonl',
+)
+const loaded = await loadSessionSnapshot(
+  SESSION_FILE,
+  nodeEnv.cwd,
+)
+if (loaded.warning) console.warn(loaded.warning)
+let session = loaded.snapshot.state
+
+// runAgent 返回后，无论 done / max_turns / aborted / failed，
+// result 中都只有已经 settle 的完整消息：
+const nextSession: SessionState = {
+  messages: result.messages,
+  usageTotals: mergeUsage(
+    session.usageTotals,
+    result.usageDelta,
+  ),
+}
+await appendSessionSnapshot(
+  SESSION_FILE,
+  nodeEnv.cwd,
+  nextSession,
+)
+session = nextSession
+```
+
+这里的顺序不能调换：
+
+1. `nextSession` 只是候选状态。
+2. 追加写入，并且 `fsync`（强制刷到磁盘）成功。
+3. 这之后它才成为当前状态。
+
+保存报错时，readline loop 不会捕获错误后接着跑，而是直接结束这个进程。原因是：错误可能发生在 append 已经写出、但 `sync` 还没确认的时候。这时磁盘上的结果不确定。如果继续接受 prompt，就会制造出第二条分叉的历史。
+
+重启后，由严格的 loader 来判断尾部是完整快照还是半写记录。
+
+writer 还会用 `a+` 模式检查文件的最后一个字节：
+
+1. 如果旧的半行没有换行结尾，先补一个换行，把它封成一条已知的损坏记录。
+2. 再追加新快照。
+
+这样可以避免两段 JSON 粘在同一个物理行里。
+
+把 `.byoaa/` 加进 `code/.gitignore`。JSONL 里可能有用户对话、私有源码和工具输出。`0700` 目录和 `0600` 文件只能降低本机被误读的风险，它不提供加密、脱敏，也不是 secret scanner（扫描密钥的工具）：
+
+```text title=".gitignore"
+.byoaa/
+```
+
+CLI 的 readline loop 天然是串行的，所以当前只有一个 writer。如果以后允许并行 run，或者多个进程打开同一个 Session，append-only 本身解决不了竞态。那时还需要文件锁、单写者服务，或者真正的日志存储。
+
+## 自动化测试与故障注入
+
+新建 `src/session.test.ts`：
+
+```ts title="src/session.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  appendFile,
+  mkdtemp,
+  rm,
+} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  appendSessionSnapshot,
+  createSessionState,
+  loadSessionSnapshot,
+  parseSessionState,
+  parseSessionSnapshot,
+} from './session.js'
+
+test('recovers the previous snapshot from a truncated tail', async () => {
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), 'byoaa-session-'),
+  )
+  const file = path.join(directory, 'session.jsonl')
+  const cwd = path.resolve(directory)
+  try {
+    const first = createSessionState()
+    first.messages.push({ role: 'user', content: 'one' })
+    const second = createSessionState()
+    second.messages.push({ role: 'user', content: 'two' })
+    second.usageTotals.inputTokens = 42
+
+    await appendSessionSnapshot(file, cwd, first)
+    await appendSessionSnapshot(file, cwd, second)
+    await appendFile(file, '{"messages":[', 'utf8')
+
+    const restored = await loadSessionSnapshot(file, cwd)
+    assert.deepEqual(restored.snapshot.state, second)
+    assert.match(restored.warning ?? '', /incomplete final/)
+
+    const third = createSessionState()
+    third.messages.push({ role: 'user', content: 'three' })
+    await appendSessionSnapshot(file, cwd, third)
+    const continued = await loadSessionSnapshot(file, cwd)
+    assert.deepEqual(continued.snapshot.state, third)
+    assert.equal(continued.warning, undefined)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('rejects an orphan tool_result snapshot', () => {
+  const state = createSessionState()
+  const raw = {
+    ...state,
+    messages: [{
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 'missing',
+        content: 'bad',
+      }],
+    }],
+  }
+  assert.equal(parseSessionState(raw), undefined)
+})
+
+test('rejects malformed tool_use and duplicate tool ids', () => {
+  const state = createSessionState()
+  assert.equal(parseSessionState({
+    ...state,
+    messages: [{
+      role: 'assistant',
+      content: [{
+        type: 'tool_use',
+        name: 'read_file',
+        input: {},
+      }],
+    }],
+  }), undefined)
+
+  assert.equal(parseSessionState({
+    ...state,
+    messages: [
+      {
+        role: 'assistant',
+        content: [
+          { type: 'tool_use', id: 'same', name: 'a', input: {} },
+          { type: 'tool_use', id: 'same', name: 'b', input: {} },
+        ],
+      },
+      {
+        role: 'user',
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'same',
+          content: 'one result cannot settle two calls',
+        }],
+      },
+    ],
+  }), undefined)
+})
+
+test('rejects unknown content blocks before replay', () => {
+  const state = createSessionState()
+  assert.equal(parseSessionState({
+    ...state,
+    messages: [{
+      role: 'assistant',
+      content: [{ type: 'future_or_corrupt_block' }],
+    }],
+  }), undefined)
+})
+
+test('round-trips thinking blocks verbatim', () => {
+  const state = createSessionState()
+  const messages = [
+    {
+      role: 'assistant',
+      content: [
+        {
+          type: 'thinking',
+          thinking: 'read the failing test first',
+          signature: 'sig-abc',
+        },
+        { type: 'redacted_thinking', data: 'opaque-payload' },
+        {
+          type: 'tool_use',
+          id: 'toolu_1',
+          name: 'read_file',
+          input: { path: 'a.ts' },
+        },
+      ],
+    },
+    {
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 'toolu_1',
+        content: 'ok',
+      }],
+    },
+  ]
+
+  // 走一次真实的 JSON 往返，否则测不到序列化丢字段。
+  const raw = JSON.parse(
+    JSON.stringify({ ...state, messages }),
+  )
+  const parsed = parseSessionState(raw)
+
+  assert.ok(parsed)
+  // 逐字相等：signature / data 少一个字符，下一次请求就是 400。
+  assert.deepEqual(parsed.messages, messages)
+})
+
+test('rejects a thinking block that lost its signature', () => {
+  const state = createSessionState()
+  assert.equal(parseSessionState({
+    ...state,
+    messages: [{
+      role: 'assistant',
+      content: [{
+        type: 'thinking',
+        thinking: 'signature was stripped by a lossy writer',
+      }],
+    }],
+  }), undefined)
+})
+
+test('does not restore persisted permission memory', () => {
+  const raw = {
+    ...createSessionState(),
+    approvalMemory: ['bash:npm publish'],
+  }
+  const restored = parseSessionState(raw)
+  assert.ok(restored)
+  assert.equal('approvalMemory' in restored, false)
+  assert.deepEqual(Object.keys(restored).sort(), [
+    'messages',
+    'usageTotals',
+  ])
+})
+
+test('does not fall back from an invalid complete snapshot', async () => {
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), 'byoaa-session-'),
+  )
+  const file = path.join(directory, 'session.jsonl')
+  const cwd = path.resolve(directory)
+  try {
+    await appendSessionSnapshot(file, cwd, createSessionState())
+    await appendFile(file, JSON.stringify({
+      cwd,
+      savedAt: Date.now(),
+      state: { messages: [], usageTotals: { inputTokens: -1 } },
+    }) + '\n', 'utf8')
+    await assert.rejects(
+      loadSessionSnapshot(file, cwd),
+      /Session snapshot state is invalid/,
+    )
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('rejects a non-absolute snapshot cwd', () => {
+  assert.throws(
+    () => parseSessionSnapshot({
+      cwd: 'relative/path',
+      savedAt: Date.now(),
+      state: createSessionState(),
+    }),
+    /cwd must be absolute/,
+  )
+})
+
+test('rejects a different current cwd by default', async () => {
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), 'byoaa-session-'),
+  )
+  const file = path.join(directory, 'session.jsonl')
+  try {
+    await appendSessionSnapshot(
+      file,
+      '/project-a',
+      createSessionState(),
+    )
+    await assert.rejects(
+      loadSessionSnapshot(file, '/project-b'),
+      /Session cwd mismatch/,
+    )
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+```
+
+本 Part 还需要一条叙事性的 fixture（按故事串起来的测试数据），但判分仍拆成确定性的断言。新建 `src/part3.test.ts`，把四章串起来：
+
+```ts title="src/part3.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { appendFile, mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import type Anthropic from '@anthropic-ai/sdk'
+import { compactMessages } from './compaction.js'
+
+// 摘要请求要和主对话共用前缀，所以这两项必须原样传进去
+const PARENT_SYSTEM = [{
+  type: 'text' as const,
+  text: 'parent system prompt',
+  cache_control: { type: 'ephemeral' as const, ttl: '5m' as const },
+}]
+const PARENT_TOOLS: Anthropic.Tool[] = []
+import { truncateToolResult } from './context.js'
+import {
+  appendSessionSnapshot,
+  loadSessionSnapshot,
+} from './session.js'
+import {
+  addModelUsage,
+  emptyUsage,
+} from './usage.js'
+
+const ROOT = 'HARD_CONSTRAINT: final answer must contain BLUE_ORBIT'
+const EARLY = 'EARLY_TOOL_NEEDLE_731'
+const usage = {
+  input_tokens: 50,
+  output_tokens: 10,
+  cache_read_input_tokens: 5_000,
+  cache_creation_input_tokens: 0,
+  cache_creation: {
+    ephemeral_5m_input_tokens: 0,
+    ephemeral_1h_input_tokens: 0,
+  },
+}
+
+// 通用截断 fixture 使用 Bash 结果；Read 已在第 10 章分页。
+test('keeps both needles through truncation, compaction and tail recovery', async () => {
+  const huge = [
+    'HEAD',
+    EARLY,
+    'x'.repeat(30_000),
+    'TAIL',
+  ].join('\n')
+  const truncated = truncateToolResult(huge, 2_000)
+  assert.match(truncated, /tool output truncated/)
+  assert.match(truncated, /HEAD/)
+  assert.match(truncated, /TAIL/)
+
+  const history: Anthropic.MessageParam[] = [
+    { role: 'user', content: ROOT },
+    {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use',
+        id: 'toolu_large',
+        name: 'bash',
+        input: { command: 'fixture-output' },
+      }],
+    },
+    {
+      role: 'user',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 'toolu_large',
+        content: truncated,
+      }],
+    },
+    { role: 'assistant', content: 'old investigation'.repeat(200) },
+    { role: 'user', content: 'continue' },
+    { role: 'assistant', content: 'recent result' },
+    { role: 'user', content: 'finish now' },
+  ]
+
+  const compacted = await compactMessages({
+    messages: history,
+    rootTask: ROOT,
+    rootTaskIndex: 0,
+    signal: new AbortController().signal,
+    keepRecentTokens: 100,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+    callModel: async (request) => {
+      // 摘要请求与父对话同前缀，工具定义原样带着
+      assert.deepEqual(request.tools, PARENT_TOOLS)
+      return {
+        content: [{
+          type: 'text',
+          text: `investigation found ${EARLY}`,
+        }],
+        stop_reason: 'end_turn',
+        usage,
+      }
+    },
+  })
+
+  // 压缩独立 oracle：root 原文与早期工具证据都在。
+  assert.deepEqual(compacted.messages[compacted.rootTaskIndex], {
+    role: 'user',
+    content: ROOT,
+  })
+  assert.match(
+    JSON.stringify(compacted.messages),
+    new RegExp(EARLY),
+  )
+
+  const ledger = emptyUsage()
+  addModelUsage(ledger, {
+    ...usage,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 5_000,
+    cache_creation: {
+      ephemeral_5m_input_tokens: 5_000,
+      ephemeral_1h_input_tokens: 0,
+    },
+  })
+  addModelUsage(ledger, usage)
+  assert.ok(ledger.cacheCreationInputTokens > 0)
+  assert.ok(ledger.cacheReadInputTokens > 0)
+
+  const finalMessages: Anthropic.MessageParam[] = [
+    ...compacted.messages,
+    {
+      role: 'assistant',
+      content: `BLUE_ORBIT; evidence=${EARLY}`,
+    },
+  ]
+  const directory = await mkdtemp(
+    path.join(os.tmpdir(), 'byoaa-part3-'),
+  )
+  const file = path.join(directory, 'session.jsonl')
+  const cwd = path.resolve(directory)
+  try {
+    await appendSessionSnapshot(file, cwd, {
+      messages: compacted.messages,
+      usageTotals: ledger,
+    })
+    await appendSessionSnapshot(file, cwd, {
+      messages: finalMessages,
+      usageTotals: ledger,
+    })
+    await appendFile(file, '{broken tail', 'utf8')
+
+    const restored = await loadSessionSnapshot(file, cwd)
+    const final = restored.snapshot.state.messages.at(-1)
+    assert.equal(final?.role, 'assistant')
+    assert.match(JSON.stringify(final), /BLUE_ORBIT/)
+    assert.match(JSON.stringify(final), new RegExp(EARLY))
+    assert.deepEqual(restored.snapshot.state.usageTotals, ledger)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+```
+
+这条 fixture 讲的是一个故事，但它不是一个含糊的判分器：
+
+- 截断、cache、compaction、Session 各自有独立的 oracle（直接给出正确答案的判分依据）。
+- 最后的 smoke（冒烟测试，快速检查整条链路能不能跑通）同时检查两样：root 任务里的约束，以及只在早期工具证据里出现的 needle（故意埋下的特定信息）。
+
+这样，summary 为空、cache 从来没命中、或者恢复错了快照，都不能靠最后一句碰巧正确的回答蒙混过关。
+
+这是本书测试不确定系统的分层方法：
+
+1. pure builder（纯函数构造器）只验证请求的结构，不碰网络。
+2. scripted `CallModel`（按脚本返回的假模型）消除采样的随机性，专门测 stop reason、usage 累加和消息不变量。
+3. 文件故障注入专门测尾行恢复。
+4. 真实 provider 的 E2E（端到端测试）放在最后，回答两个问题：cache 是否真的命中，summary 之后模型是否还能完成任务。
+
+叙事 fixture 负责把能力串起来，独立 oracle 负责指出是哪一层坏了。不能把“最终答案看起来对”当成唯一的判分标准。
+
+真实验收按下面的步骤做：
+
+1. 启动 CLI，完成至少两个 prompt 后退出。
+2. 再启动一次，应该自动恢复。
+3. 手动截掉 JSONL 最后一行的一部分，再启动，应该带 warning 回到前一份快照。
+4. 另写一条字段非法的完整记录，启动必须失败，而不是回退。
+5. 把快照复制到不同的 cwd，也必须拒绝静默恢复。
+6. 恢复后第一次 Write / Bash，仍然要重新询问权限。
+
+## 已验证的边界
+
+- **重写单一 JSON 时崩溃使整会话不可解析**。每次 append 完整 envelope；仅半写尾行带 warning 回退上一条。
+- **字段非法的完整记录被静默跳过**。完整记录严格校验；非法字段必须失败，不扫描更旧记录。
+- **Session 从 A 项目被带到 B 项目执行**。envelope 保存绝对 `cwd`；默认恢复不一致即失败，第 20 章才允许显式确认。
+
+跨轮状态已经有了保存边界。下一章把 Todo 和计划模式加入同一份会话快照。

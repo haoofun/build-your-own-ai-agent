@@ -1,0 +1,1114 @@
+---
+title: '12 · 上下文压缩：compaction'
+description: '在合法消息边界手写有损压缩，逐字锚定当前任务，并把已 settle 工具事实确定性带过去'
+---
+
+缓存让长上下文更便宜，但上下文并没有变短。第 10 章算出的输入 token 一旦到达触发线，本章就主动把旧历史换成一段 summary（总结）。
+
+这是全书第一次有意丢掉信息。所以本章更关心“出错时会怎样”，而不只是 happy path（一切顺利时走的路径）。
+
+## 能力边界与控制流
+
+```text
+count current input
+  < contextWindow - reserveTokens → 正常主请求
+  ≥ contextWindow - reserveTokens
+      → 枚举合法 cut（不能从 tool_result 开始）
+      → recent suffix ≤ keepRecentTokens
+      → summary request（同 system、同工具定义，只在末尾追加一条总结指令）
+      → stop_reason 必须等于 end_turn，且 text 非空
+      → current root task 原文 + summary + deterministic tool facts + recent
+      → 再 count：必须下降且低于触发线，否则本 run failed
+```
+
+两个参数分工不同：
+
+- `reserveTokens` 决定什么时候触发压缩。它给主请求的输出和一次总结调用留出空间。
+- `keepRecentTokens` 决定压缩后至少保留多少最近的消息（recent）。
+
+这两个值之间必须留出 gap（间隔）。如果用同一个阈值既当触发线、又当保留目标，会发生下面的事：
+
+1. 压缩后保留下来的内容，刚好贴着阈值。
+2. 再加上真实生成的 summary，输入又回到阈值以上。
+3. 于是之后每个 turn 都要再压一次。
+
+### 为什么切割只发生在消息边界
+
+`isLegalCompactionCut` 有两条规则：
+
+1. 只允许在两条消息之间切。
+2. 切点不能落在含 `tool_result` 的消息上。
+
+直接原因是配对。一条 `tool_use` 和它的 `tool_result` 如果被分到切点两边，请求当场就不合法。
+
+这条规则还顺带守住了另一件事，而本章并没有专门为它设计。
+
+压缩其实是在重写历史。但历史里有一类内容**不能被重写**：思考模型返回的 `thinking` 和 `redacted_thinking` 块。同一个 assistant turn 里的这串块必须原样回传，不能重排，不能编辑，也不能只回传一部分（见第 07 章）。
+
+“只在消息边界切、不拆开 tool 往返”，正好意味着一个 turn 内部的内容块数组从来没被打开过。丢掉的是整条消息，保留的也是整条消息。
+
+为什么要专门写下来？因为**换一种同样合理的实现就会出错**。比如：
+
+- 为了多省一点 token，去截断某条 assistant 消息里的内容块；
+- 或者只保留 text 块，把思考过程丢掉。
+
+这样做的话，压缩后的第一次请求会返回 400，而且错误信息里不会提到压缩。
+
+本章的安全来自切割的粒度，不是因为代码懂 thinking 的规则。这种约束应该记成不变量（invariant，任何改动都必须保持成立的条件），而不是留给下一个改代码的人重新踩坑。
+
+### 摘要请求自己也要付缓存的钱
+
+压缩时的总结调用本身也消耗输入和输出 token。如果它改动了主请求的前缀，能复用的缓存就会变少。所以算账时，不能只算压缩后省下的输入。
+
+缓存按 tools → system → messages 的顺序匹配累积前缀。某一层变了，会影响这一层和它后面的缓存。更前面没变的部分，如果已经有有效的缓存断点，仍然可能命中。并不是任何一处变化都会让命中归零。[官方失效规则](https://platform.claude.com/docs/en/build-with-claude/prompt-caching#what-invalidates-the-cache)
+
+| 层 | 主请求 | 另一种摘要请求 | 影响 |
+|---|---|---|---|
+| tools | 完整工具定义 | `tools: []` | 工具定义变化，后续前缀也失配 |
+| system | `buildSystemPrompt()` | 专用总结 system | system 及后面的历史失配；更前面的工具缓存仍可能有效 |
+| messages | 当前历史 | 跳过 root task 那一条 | 不再是真前缀，从被跳过的位置起失配 |
+
+表里的“失配”，指这一层及后面的内容和已有缓存对不上，没法复用。“真前缀”指从开头起一条不少、一条不改的连续历史。
+
+“抽取哪些事实”和“送什么给总结模型”是两件事：
+
+- 事实抽取可以只看即将被丢掉的内容。
+- 总结请求如果想复用已有的历史缓存，就要保持真前缀，不能从中间挖掉一条消息。
+
+所以本章的总结请求这样组装：
+
+1. 用同一份 `system`。
+2. 用同样的工具定义和工具选择设置。
+3. 取历史的真前缀。
+4. 在末尾追加总结指令。
+
+还有一种做法：改成 `tool_choice: { type: 'none' }`，更强地限制模型调用工具。但官方规则写明，改变 `tool_choice` 会让 messages 缓存失效；更前面的 tools/system 缓存仍可能有效。所以它不是没有意义的改法，而是另一个需要对照测试的选项。
+
+当前代码没有用 API 参数禁止工具。它在末尾的 user 消息里，要求模型只返回总结文本。遇到下面任何一种响应，就拒绝提交：
+
+- 响应要求调用工具；
+- 响应被截断；
+- 文本为空。
+
+总结响应里的工具调用也不会被执行。
+
+普通主请求和总结请求共享前缀，这给缓存复用留了机会。但实际能不能命中，还受最短可缓存长度、TTL 和断点查找的影响。到底省了多少，必须用真实的 usage 验证。
+
+总结指令放在 user 消息里，还带来两个变化：
+
+- 它和基础 system 相比，优先级不一样了。
+- 压缩后它怎么被保留，也不一样了。
+
+模型能不能可靠地遵守指令、总成本是否下降，都要单独验收。不能把一份 system 提示词当成总结质量的确定性保证。
+
+`ModelRequest` 去掉了 `cache?: boolean` 开关。这个开关原本只是为了在总结调用时关掉缓存。现在总结也用现有的缓存设置，并把自己实际观测到的用量记进账本。
+
+### 哪些内容不交给 summary 决定
+
+有三类内容不靠模型总结，而是由程序确定性地放回去。
+
+**1. 当前任务原文（`rootTask`）**
+
+- CLI 调用 `runAgent` 时显式传入 `rootTask`。
+- 它就是用户这次输入的原始字符串，不是 Session 里的第一条 user message。
+- 第 11 章已经把 context 更新和用户原文分成了两条消息，所以取 root task 时不用解析混合的 block。
+- 压缩后，这段原文单独放回一条 user 消息。位置在恢复说明、记忆和 pinned 消息之后。
+
+**2. 当前的 project/runtime 快照**
+
+这部分也不能只交给 summary。原因是：
+
+1. 压缩会丢掉产生这些差分的旧消息。
+2. 如果下一轮磁盘状态没变，差分器不会重发它们。
+3. 结果是模型再也看不到当前的项目规则和运行环境。
+
+所以 CLI 要从当前 `ContextSnapshot` 重建一条 pinned context message（压缩后固定放回的上下文消息），压缩后确定性地放回去。后面的 Todo 和 Skill 也走这个入口。这里固定的是“当前值”，不是所有历史版本。
+
+**3. 已经 settle 的工具调用**
+
+settle 指一次工具调用和它的结果都已经完整返回、配成了一对。这部分也不只靠模型回忆：
+
+- runtime 从配对完整的 `tool_use` / `tool_result` 构造 `CompactionDetails`。
+- 里面保存工具名、输入和结果摘录。
+- 它的来源是已经提交的事件，不是让模型再采样一次。
+
+summary 仍然有损。但它改不了“哪个工具真的执行过、返回了什么”。
+
+这不是凭空担心。D4 spike（前期的一次探索实验）用同一份代码、同一个 prompt 跑了 F、G 两次。两次都在 turn 5、8 发生了真实压缩：
+
+- G 保住了 `MAX_RETRIES=7`、第八次断开和事故日期，完整答对。
+- F 压缩后的上下文里仍留着 `MAX_RETRIES=7`，却忘了用户最初问的是什么，最后反问“请问主要问题是什么？”。
+
+**同代码、同 prompt，一次对、一次错。** 这说明 compaction 不只是有损，它还是一次新的随机采样。
+
+所以两个设计各管一件事：
+
+- `rootTask` 管的是：任务原文不能靠采样来保真。
+- `CompactionDetails` 管的是：已经执行过的硬事实，不能只靠 summary 转述。
+
+F / G 是 spike 里已经复现的现象，是这套设计的依据。但它不等于加了锚定之后已经通过了真实 E2E（端到端测试）。修复后的双 needle demo 还要单独跑。needle 指故意埋在长上下文里的一条特定信息，用来检查模型最后还记不记得。
+
+这个区别也给第六部分定下了标准：确定性的事实，用结构化的 oracle 来判，不让另一个 LLM 凭印象打分。oracle 指一个能直接给出正确答案、用来对照判分的程序或数据。
+
+官方目前提供服务端 compaction 的 beta 版。但截至 2026-08-25，它的支持模型列表里没有本书用的 Claude Haiku 4.5。所以本书继续手写压缩，不把某个 provider 专有的 block 混进消息模型。
+
+官方的设计里还有一个细节：顶层 usage 不包含 compaction 那几次调用（iteration）的用量，必须去读 `iterations[]`。这反过来说明，手写版也必须主动把总结调用的 usage 加进总账。
+
+## 完整代码增量
+
+`src/model.ts` 给内部 summary 增加一个可选的输出上限。总结沿用 automatic cache 和相同的工具选择设置，不发送空工具表：
+
+```ts title="src/model.ts"
+export type ModelRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: SystemPrompt
+  signal: AbortSignal
+  maxTokens?: number
+  onTextDelta(delta: string): void
+  onRetry?(retry: ModelRetry): void
+}
+
+export function buildMessageParams(
+  request: ModelRequest,
+): Anthropic.MessageStreamParams {
+  return {
+    model: MODEL,
+    max_tokens: request.maxTokens ?? 8192,
+    system: request.system,
+    messages: request.messages,
+    tools: request.tools,
+    cache_control: {
+      type: 'ephemeral',
+      ttl: '5m',
+    },
+    ...(request.tools.length === 0
+      ? {}
+      : {
+          tool_choice: {
+            type: 'auto' as const,
+            disable_parallel_tool_use: false,
+          },
+        }),
+  }
+}
+```
+
+第 11 章把 context 更新和用户原文分开保存了。所以下面的 `readRootTask` 只接受纯字符串的 user message。下面这些都不会被误认成任务：
+
+- 单块的模式通知；
+- Skill；
+- context 更新；
+- tool result。
+
+自动压缩和后面的 `/compact` 共用这个判断。
+
+Messages API 允许连续出现同一角色的消息。但协议允许，不代表应用可以混用消息的含义。本课程自己的约定是：
+
+- context 用 content block 数组；
+- root task 用字符串；
+- 索引对不上就立即失败。
+
+[Messages API](https://platform.claude.com/docs/en/api/messages/create)
+
+新建 `src/compaction.ts`：
+
+```ts title="src/compaction.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type {
+  CallModel,
+  SystemPrompt,
+} from './model.js'
+import type { Usage } from './usage.js'
+import {
+  addModelUsage,
+  emptyUsage,
+} from './usage.js'
+
+// 只有纯字符串 user message 是 root task。
+// context、模式通知、Skill 和 tool_result 都不能冒充用户任务。
+export function readRootTask(message: Anthropic.MessageParam | undefined): string | undefined {
+  if (message?.role !== 'user') return undefined
+  return typeof message.content === 'string'
+    ? message.content
+    : undefined
+}
+
+export type CompactionConfig = {
+  contextWindow: number
+  reserveTokens: number
+  keepRecentTokens: number
+  summaryMaxTokens?: number
+}
+
+export type CompactionFact = {
+  tool: string
+  input: string
+  result: string
+  isError: boolean
+}
+
+export type CompactionDetails = {
+  settledToolCalls: CompactionFact[]
+}
+
+type CompactMessagesOptions = {
+  messages: Anthropic.MessageParam[]
+  rootTask: string
+  rootTaskIndex: number
+  callModel: CallModel
+  signal: AbortSignal
+  keepRecentTokens: number
+  summaryMaxTokens?: number
+  // 与父对话逐字节相同的这两项，是摘要请求能命中缓存的前提
+  system: SystemPrompt
+  tools: Anthropic.Tool[]
+  // 压缩只改写 messages，被钉住的内容必须在压缩后重新出现
+  pinned?: Anthropic.MessageParam[]
+  onUsageDelta?(usageDelta: Usage): void
+}
+
+export type CompactMessagesResult = {
+  messages: Anthropic.MessageParam[]
+  usageDelta: Usage
+  cutIndex: number
+  rootTaskIndex: number
+  details: CompactionDetails
+}
+
+// 总结指令从独占的 system prompt 降级成最后一条 user 消息。
+// 换来的是这次请求与父对话共用同一个前缀。
+export const SUMMARY_INSTRUCTION = `Write the continuation summary now.
+Summarize the supplied coding-agent history for continuation.
+Preserve decisions, unresolved errors, file paths, symbols and next steps.
+Do not invent tool results. Return only the summary as plain text.
+Do not call any tools.`
+
+const MEMORY_PREFIX = 'BYOAA_COMPACTION\n'
+
+function blocks(
+  content: Anthropic.MessageParam['content'],
+): Anthropic.ContentBlockParam[] {
+  return typeof content === 'string'
+    ? [{ type: 'text', text: content }]
+    : content
+}
+
+function isToolResultMessage(
+  message: Anthropic.MessageParam,
+): boolean {
+  return message.role === 'user' &&
+    Array.isArray(message.content) &&
+    message.content.some(
+      (block) => block.type === 'tool_result',
+    )
+}
+
+export function isLegalCompactionCut(
+  messages: Anthropic.MessageParam[],
+  index: number,
+): boolean {
+  if (index < 0 || index > messages.length) return false
+  // 在尾部切代表 recent 为空；只要输入历史本身已 settle，就是合法退路。
+  if (index === messages.length) return true
+  return !isToolResultMessage(messages[index]!)
+}
+
+// 这里只用于挑 recent suffix，不承担窗口真值；窗口闸门仍用 API count。
+export function estimateMessageTokens(
+  message: Anthropic.MessageParam,
+): number {
+  return Math.max(
+    1,
+    Math.ceil(JSON.stringify(message).length / 4),
+  )
+}
+
+export function findRecentCutIndex(
+  messages: Anthropic.MessageParam[],
+  keepRecentTokens: number,
+): number {
+  if (messages.length === 0) return 0
+  let tokens = 0
+  let cutIndex = messages.length
+
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    tokens += estimateMessageTokens(messages[index]!)
+    if (tokens > keepRecentTokens) break
+    if (isLegalCompactionCut(messages, index)) {
+      cutIndex = index
+    }
+  }
+
+  return cutIndex
+}
+
+function resultText(
+  block: Anthropic.ToolResultBlockParam,
+): string {
+  if (typeof block.content === 'string') {
+    return block.content
+  }
+  return JSON.stringify(block.content)
+}
+
+function excerpt(value: string, max = 800): string {
+  return value.length <= max
+    ? value
+    : `${value.slice(0, max)}…`
+}
+
+export function buildCompactionDetails(
+  messages: Anthropic.MessageParam[],
+): CompactionDetails {
+  const pending = new Map<
+    string,
+    Anthropic.ToolUseBlockParam
+  >()
+  const facts: CompactionFact[] = []
+
+  // 前一次 compaction 的事实仍由 runtime 生成的 JSON 继承，
+  // 绝不要求下一次 summary 模型“记得把它们再写一遍”。
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of blocks(message.content)) {
+      if (block.type !== 'text' ||
+        !block.text.startsWith(MEMORY_PREFIX)) continue
+      try {
+        const parsed = JSON.parse(
+          block.text.slice(MEMORY_PREFIX.length),
+        ) as { details?: CompactionDetails }
+        for (const fact of parsed.details?.settledToolCalls ?? []) {
+          if (
+            typeof fact.tool === 'string' &&
+            typeof fact.input === 'string' &&
+            typeof fact.result === 'string' &&
+            typeof fact.isError === 'boolean'
+          ) facts.push(fact)
+        }
+      } catch {
+        // 不是 runtime 生成的有效 memory block，不作为确定性事实。
+      }
+    }
+  }
+
+  for (const message of messages) {
+    for (const block of blocks(message.content)) {
+      if (block.type === 'tool_use') {
+        pending.set(block.id, block)
+      }
+      if (block.type === 'tool_result') {
+        const toolUse = pending.get(block.tool_use_id)
+        if (!toolUse) continue
+        facts.push({
+          tool: toolUse.name,
+          input: excerpt(JSON.stringify(toolUse.input)),
+          result: excerpt(resultText(block)),
+          isError: block.is_error === true,
+        })
+        pending.delete(block.tool_use_id)
+      }
+    }
+  }
+
+  const unique = new Map<string, CompactionFact>()
+  for (const fact of facts) {
+    unique.set(JSON.stringify(fact), fact)
+  }
+  return {
+    // recent facts are more useful and keep this deterministic block bounded
+    settledToolCalls: [...unique.values()].slice(-24),
+  }
+}
+
+function detailsText(details: CompactionDetails): string {
+  if (details.settledToolCalls.length === 0) {
+    return 'No settled tool calls were discarded.'
+  }
+  return details.settledToolCalls
+    .map((fact, index) =>
+      `${index + 1}. ${fact.tool}(${fact.input}) -> ` +
+      `${fact.isError ? 'ERROR ' : ''}${fact.result}`,
+    )
+    .join('\n')
+}
+
+function summaryText(
+  content: Anthropic.ContentBlockParam[],
+): string {
+  return content
+    .filter(
+      (block): block is Anthropic.TextBlockParam =>
+        block.type === 'text',
+    )
+    .map((block) => block.text)
+    .join('')
+    .trim()
+}
+
+function compactedMessages(
+  rootTask: string,
+  summary: string,
+  details: CompactionDetails,
+  recent: Anthropic.MessageParam[],
+  pinned: readonly Anthropic.MessageParam[],
+): Anthropic.MessageParam[] {
+  const memory: Anthropic.TextBlockParam = {
+    type: 'text',
+    text: MEMORY_PREFIX + JSON.stringify({
+      summary,
+      details,
+      renderedDetails: detailsText(details),
+    }),
+  }
+  const prefix: Anthropic.MessageParam[] = [
+    {
+      role: 'user',
+      content: 'Restore this compacted session context before continuing.',
+    },
+    { role: 'assistant', content: [memory] },
+    // 当前 project/runtime、Todo 与已加载 Skill 在这里重建。
+    ...pinned,
+    // 旧 Session memory 在前；当前 run 任务原文唯一、且仍在进度之前。
+    { role: 'user', content: rootTask },
+  ]
+  return [...prefix, ...recent]
+}
+
+export async function compactMessages(
+  opts: CompactMessagesOptions,
+): Promise<CompactMessagesResult> {
+  const rootMessage = opts.messages[opts.rootTaskIndex]
+  if (readRootTask(rootMessage) !== opts.rootTask) {
+    throw new Error('rootTaskIndex does not identify the current root task')
+  }
+  // root 以前是旧 Session，必须全部进 summary；只在 root 后的当前 run
+  // 进度里选择 recent，不能把旧 answer 重排到新 root 后面。
+  const previousSession = opts.messages.slice(0, opts.rootTaskIndex)
+  const currentProgress = opts.messages.slice(opts.rootTaskIndex + 1)
+  const cutIndex = findRecentCutIndex(
+    currentProgress,
+    opts.keepRecentTokens,
+  )
+  const discarded = [
+    ...previousSession,
+    ...currentProgress.slice(0, cutIndex),
+  ]
+  const recent = currentProgress.slice(cutIndex)
+  if (discarded.length === 0) {
+    throw new Error('No history is available to compact')
+  }
+  const details = buildCompactionDetails(discarded)
+
+  // 事实抽取只看会被丢弃的部分，但送给模型的必须是 messages 的
+  // 真前缀——中间挖个洞就不再是前缀，缓存从洞那里往后全部失配。
+  const summaryInput = opts.messages.slice(
+    0,
+    opts.rootTaskIndex + 1 + cutIndex,
+  )
+
+  const response = await opts.callModel({
+    messages: [
+      ...summaryInput,
+      { role: 'user', content: SUMMARY_INSTRUCTION },
+    ],
+    tools: opts.tools,
+    system: opts.system,
+    signal: opts.signal,
+    maxTokens: opts.summaryMaxTokens ?? 2_048,
+    onTextDelta: () => {},
+  })
+
+  const usageDelta = emptyUsage()
+  addModelUsage(usageDelta, response.usage)
+  // 已完成的失败 summary 同样计费；先上卷，再判断能否提交内容。
+  opts.onUsageDelta?.(usageDelta)
+
+  if (response.stop_reason !== 'end_turn') {
+    throw new Error(
+      `Compaction summary was incomplete: ${response.stop_reason}`,
+    )
+  }
+  const summary = summaryText(response.content)
+  if (summary === '') {
+    throw new Error('Compaction summary was empty')
+  }
+
+  return {
+    messages: compactedMessages(
+      opts.rootTask,
+      summary,
+      details,
+      recent,
+      opts.pinned ?? [],
+    ),
+    usageDelta,
+    cutIndex,
+    // prefix 是 2 条固定消息 + pinned，root task 紧随其后
+    rootTaskIndex: 2 + (opts.pinned?.length ?? 0),
+    details,
+  }
+}
+
+export function compactionTrigger(
+  config: CompactionConfig,
+): number {
+  const trigger =
+    config.contextWindow - config.reserveTokens
+  if (
+    trigger <= 0 ||
+    config.keepRecentTokens >= trigger
+  ) {
+    throw new Error(
+      'Compaction config must leave a gap below the trigger',
+    )
+  }
+  return trigger
+}
+
+export function assertCompactionReducedInput(
+  before: number,
+  after: number,
+  trigger: number,
+): void {
+  if (after >= before) {
+    throw new Error(
+      `Compaction did not reduce input: ${before} -> ${after}`,
+    )
+  }
+  if (after >= trigger) {
+    throw new Error(
+      `Compaction remained above trigger: ${after} >= ${trigger}`,
+    )
+  }
+}
+```
+
+`src/usage.ts` 增加一个原地相加账本的版本，用来把 summary 的 usage 加进总账：
+
+```ts title="src/usage.ts"
+export function addUsage(
+  total: Usage,
+  addition: Usage,
+): void {
+  total.inputTokens += addition.inputTokens
+  total.outputTokens += addition.outputTokens
+  total.cacheReadInputTokens += addition.cacheReadInputTokens
+  total.cacheCreationInputTokens += addition.cacheCreationInputTokens
+  total.cacheCreation5mInputTokens +=
+    addition.cacheCreation5mInputTokens
+  total.cacheCreation1hInputTokens +=
+    addition.cacheCreation1hInputTokens
+}
+```
+
+`src/agent.ts` 改三处：
+
+1. `messages` 改成 `let`。
+2. options 新增当前 run 的 root task 和 compaction 配置。
+3. 每轮主请求前插入下面这段。
+
+事件只报告压缩的开始和完成，不把隐藏的 summary 当成普通的 text delta 显示出来：
+
+```ts title="src/agent.ts"
+import {
+  assertCompactionReducedInput,
+  compactMessages,
+  compactionTrigger,
+  readRootTask,
+  type CompactionConfig,
+} from './compaction.js'
+import { addUsage } from './usage.js'
+
+export type AgentEvent =
+  // 保留已有事件
+  | { type: 'compaction_start'; beforeTokens: number }
+  | {
+      type: 'compaction_end'
+      beforeTokens: number
+      afterTokens: number
+      cutIndex: number
+    }
+
+type RunAgentOptions = {
+  // 保留第 11 章字段
+  rootTask: string
+  compaction?: CompactionConfig
+  // 压缩后必须重新出现的消息，由调用方决定装什么
+  pinned?: Anthropic.MessageParam[]
+}
+
+// runAgent 顶部：
+let messages = [...opts.messages]
+// 保留 usageDelta、context 和 finish 的初始化；下面的校验放在 finish 定义后。
+let rootTaskIndex = messages.length - 1
+if (
+  readRootTask(messages[rootTaskIndex]) !== opts.rootTask
+) {
+  return finish({
+    reason: 'failed',
+    error: {
+      code: 'INVALID_ROOT_TASK',
+      message: 'rootTask must be the current run input message',
+    },
+  })
+}
+
+// for loop 内，把第 10 章的 const nextEstimatedInputTokens 改成 let；
+// 取得估算后、主 callModel 前：
+if (opts.compaction) {
+  const trigger = compactionTrigger(opts.compaction)
+  if (nextEstimatedInputTokens >= trigger) {
+    const beforeTokens = nextEstimatedInputTokens
+    opts.onEvent?.({
+      type: 'compaction_start',
+      beforeTokens,
+    })
+    const compacted = await compactMessages({
+      messages,
+      rootTask: opts.rootTask,
+      rootTaskIndex,
+      callModel: opts.callModel,
+      signal: opts.signal,
+      keepRecentTokens: opts.compaction.keepRecentTokens,
+      summaryMaxTokens: opts.compaction.summaryMaxTokens,
+      // 与主请求逐字节相同，摘要请求才能读到父对话的缓存
+      system: opts.system,
+      tools: definitions,
+      pinned: opts.pinned,
+      onUsageDelta: (summaryUsageDelta) => {
+        addUsage(usageDelta, summaryUsageDelta)
+      },
+    })
+    messages = compacted.messages
+    rootTaskIndex = compacted.rootTaskIndex
+
+    const afterTokens = await opts.countInputTokens({
+      messages,
+      tools: definitions,
+      system: opts.system,
+      signal: opts.signal,
+    })
+    assertCompactionReducedInput(
+      beforeTokens,
+      afterTokens,
+      trigger,
+    )
+    nextEstimatedInputTokens = afterTokens
+    context = {
+      ...context,
+      nextEstimatedInputTokens: afterTokens,
+    }
+    opts.onEvent?.({
+      type: 'compaction_end',
+      beforeTokens,
+      afterTokens,
+      cutIndex: compacted.cutIndex,
+    })
+  }
+}
+```
+
+CLI 调用时，把当前输入原文作为 root task，并使用之间留有明确 gap 的默认值：
+
+```ts title="src/cli.ts"
+rootTask: line,
+pinned: contextSnapshot === undefined
+  ? []
+  : [{
+      role: 'user',
+      content: contextUpdateBlocks(undefined, contextSnapshot),
+    }],
+compaction: {
+  contextWindow: 200_000,
+  reserveTokens: 24_000,
+  keepRecentTokens: 16_000,
+  summaryMaxTokens: 2_048,
+},
+```
+
+这里 previous 传 `undefined`，是为了强制把当前快照的 project 和 runtime 两块都完整渲染出来。如果拿当前快照和它自己做 diff，结果正好为空，压缩后模型就会丢掉当前的项目规则和运行环境。
+
+## 自动化测试与故障注入
+
+新建 `src/compaction.test.ts`：
+
+```ts title="src/compaction.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type Anthropic from '@anthropic-ai/sdk'
+import {
+  assertCompactionReducedInput,
+  buildCompactionDetails,
+  compactMessages,
+  findRecentCutIndex,
+  isLegalCompactionCut,
+  SUMMARY_INSTRUCTION,
+} from './compaction.js'
+
+// 摘要请求要和主对话共用前缀，所以这两项必须原样传进去
+const PARENT_SYSTEM = [{
+  type: 'text' as const,
+  text: 'parent system prompt',
+  cache_control: { type: 'ephemeral' as const, ttl: '5m' as const },
+}]
+const PARENT_TOOLS: Anthropic.Tool[] = []
+
+const ZERO_USAGE = {
+  input_tokens: 10,
+  output_tokens: 5,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_creation: {
+    ephemeral_5m_input_tokens: 0,
+    ephemeral_1h_input_tokens: 0,
+  },
+}
+
+const paired: Anthropic.MessageParam[] = [
+  { role: 'user', content: 'ROOT_NEEDLE' },
+  {
+    role: 'assistant',
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_read',
+      name: 'read_file',
+      input: { path: 'src/a.ts' },
+    }],
+  },
+  {
+    role: 'user',
+    content: [{
+      type: 'tool_result',
+      tool_use_id: 'toolu_read',
+      content: '1\tEARLY_EVIDENCE',
+    }],
+  },
+  { role: 'assistant', content: 'continue' },
+  { role: 'user', content: 'latest question' },
+]
+
+test('never chooses a cut that starts with tool_result', () => {
+  assert.equal(isLegalCompactionCut(paired, 2), false)
+  assert.notEqual(findRecentCutIndex(paired, 40), 2)
+})
+
+test('can summarize an oversized settled pair with no recent suffix', () => {
+  const progress: Anthropic.MessageParam[] = [
+    {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use', id: 'large', name: 'bash', input: { command: 'fixture-output' },
+      }],
+    },
+    {
+      role: 'user',
+      content: [{
+        type: 'tool_result', tool_use_id: 'large', content: 'x'.repeat(2_000),
+      }],
+    },
+  ]
+  assert.equal(findRecentCutIndex(progress, 1), progress.length)
+  assert.equal(isLegalCompactionCut(progress, progress.length), true)
+})
+
+test('derives hard facts only from settled tool pairs', () => {
+  const details = buildCompactionDetails(paired)
+  assert.deepEqual(details.settledToolCalls, [{
+    tool: 'read_file',
+    input: '{"path":"src/a.ts"}',
+    result: '1\tEARLY_EVIDENCE',
+    isError: false,
+  }])
+})
+
+test('keeps root task verbatim and rejects truncated summary', async () => {
+  const base = {
+    messages: paired,
+    rootTask: 'ROOT_NEEDLE',
+    rootTaskIndex: 0,
+    signal: new AbortController().signal,
+    keepRecentTokens: 40,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+  }
+  const compacted = await compactMessages({
+    ...base,
+    callModel: async (request) => {
+      // 摘要请求必须与父对话共用前缀：同 system、同工具定义，
+      // 消息是真前缀，只有末尾多一条总结指令。
+      assert.deepEqual(request.system, PARENT_SYSTEM)
+      assert.deepEqual(request.tools, PARENT_TOOLS)
+      const last = request.messages[request.messages.length - 1]
+      assert.deepEqual(last, {
+        role: 'user',
+        content: SUMMARY_INSTRUCTION,
+      })
+      assert.deepEqual(
+        request.messages.slice(0, -1),
+        paired.slice(0, request.messages.length - 1),
+      )
+      return {
+        content: [{ type: 'text', text: 'summary' }],
+        stop_reason: 'end_turn',
+        usage: ZERO_USAGE,
+      }
+    },
+  })
+  assert.deepEqual(compacted.messages[0], {
+    role: 'user',
+    content: 'Restore this compacted session context before continuing.',
+  })
+  assert.deepEqual(compacted.messages[compacted.rootTaskIndex], {
+    role: 'user',
+    content: 'ROOT_NEEDLE',
+  })
+
+  assert.equal(
+    compacted.messages.filter(
+      (message) => message.content === 'ROOT_NEEDLE',
+    ).length,
+    1,
+  )
+})
+
+for (const stopReason of [
+  'max_tokens',
+  'model_context_window_exceeded',
+  'refusal',
+  'pause_turn',
+  null,
+] as const) {
+  test(`rejects incomplete summary stop reason: ${stopReason}`, async () => {
+    let billedInput = 0
+    await assert.rejects(
+      compactMessages({
+        messages: paired,
+        rootTask: 'ROOT_NEEDLE',
+        rootTaskIndex: 0,
+        signal: new AbortController().signal,
+        keepRecentTokens: 40,
+        system: PARENT_SYSTEM,
+        tools: PARENT_TOOLS,
+        onUsageDelta: (value) => {
+          billedInput += value.inputTokens
+        },
+        callModel: async () => ({
+          content: [{ type: 'text', text: 'half' }],
+          stop_reason: stopReason,
+          usage: ZERO_USAGE,
+        }),
+      }),
+      new RegExp(`summary was incomplete: ${stopReason}`),
+    )
+    // 内容拒绝提交，但已完成 summary 的 usage 不能丢。
+    assert.equal(billedInput, ZERO_USAGE.input_tokens)
+  })
+}
+
+test('carries deterministic facts across repeated compactions', async () => {
+  const summarize = async () => ({
+    content: [{ type: 'text' as const, text: 'summary' }],
+    stop_reason: 'end_turn' as const,
+    usage: ZERO_USAGE,
+  })
+  const first = await compactMessages({
+    messages: paired,
+    rootTask: 'ROOT_NEEDLE',
+    rootTaskIndex: 0,
+    signal: new AbortController().signal,
+    keepRecentTokens: 40,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+    callModel: summarize,
+  })
+  const grown = [
+    ...first.messages,
+    { role: 'user' as const, content: 'more work' },
+    {
+      role: 'assistant' as const,
+      content: 'new history'.repeat(200),
+    },
+    { role: 'user' as const, content: 'finish' },
+  ]
+  const second = await compactMessages({
+    messages: grown,
+    rootTask: 'ROOT_NEEDLE',
+    rootTaskIndex: first.rootTaskIndex,
+    signal: new AbortController().signal,
+    keepRecentTokens: 40,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+    callModel: summarize,
+  })
+
+  assert.match(JSON.stringify(second.details), /EARLY_EVIDENCE/)
+  assert.equal(
+    second.messages.filter(
+      (message) => message.content === 'ROOT_NEEDLE',
+    ).length,
+    1,
+  )
+})
+
+test('summarizes all pre-root Session history instead of reordering it after root', async () => {
+  const messages: Anthropic.MessageParam[] = [
+    { role: 'user', content: 'old question' },
+    { role: 'assistant', content: 'OLD_ANSWER_MUST_NOT_BE_RECENT' },
+    { role: 'user', content: 'ROOT_NEEDLE' },
+    {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use', id: 'current', name: 'read_file', input: { path: 'x' },
+      }],
+    },
+    {
+      role: 'user',
+      content: [{
+        type: 'tool_result', tool_use_id: 'current', content: 'current result',
+      }],
+    },
+  ]
+  const result = await compactMessages({
+    messages,
+    rootTask: 'ROOT_NEEDLE',
+    rootTaskIndex: 2,
+    signal: new AbortController().signal,
+    keepRecentTokens: 100,
+    system: PARENT_SYSTEM,
+    tools: PARENT_TOOLS,
+    callModel: async (request) => {
+      assert.match(JSON.stringify(request.messages), /OLD_ANSWER_MUST_NOT_BE_RECENT/)
+      return {
+        content: [{ type: 'text', text: 'old session summarized' }],
+        stop_reason: 'end_turn', usage: ZERO_USAGE,
+      }
+    },
+  })
+  const afterRoot = result.messages.slice(result.rootTaskIndex + 1)
+  assert.doesNotMatch(JSON.stringify(afterRoot), /OLD_ANSWER_MUST_NOT_BE_RECENT/)
+  assert.equal(
+    result.messages.filter((message) => message.content === 'ROOT_NEEDLE').length,
+    1,
+  )
+})
+
+test('fails instead of compacting again when there is no gap', () => {
+  assert.throws(
+    () => assertCompactionReducedInput(180, 180, 176),
+    /did not reduce/,
+  )
+  assert.throws(
+    () => assertCompactionReducedInput(180, 177, 176),
+    /remained above trigger/,
+  )
+})
+```
+
+上面的 table 把这些 stop reason 都写成了可执行的断言：`max_tokens`、`model_context_window_exceeded`、`refusal`、`pause_turn` 和 `null`。只有 `end_turn` 加非空 text 才会被接受。响应失败时，它的 usage 也要先加进总账。
+
+低阈值的真实 demo 必须同时埋两个 needle：
+
+1. 一个只出现在当前 root task 里。
+2. 一个只出现在早期已 settle 的 tool result 里。
+
+最终回答两个都答对，才算通过。只看 root needle 不够：就算 summary 是空的，也可能碰巧过关。
+
+再补一组跨章节的输入测试。它从第 11 章的“context 消息 + root 消息”开始，实际调用压缩函数和带压缩的 loop。它不是只拿一段脱离上下文的字符串夹具去检查 root。
+
+```ts title="src/root-input.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type Anthropic from '@anthropic-ai/sdk'
+import { runAgent } from './agent.js'
+import { compactMessages, readRootTask } from './compaction.js'
+import type { ExecutionEnv } from './env.js'
+import type { ModelResponse } from './model.js'
+
+const raw = '保留原文  \n不要改 API。'
+const context: Anthropic.MessageParam = { role: 'user', content: [
+  { type: 'text', text: '<runtime-context>clock=current</runtime-context>' },
+] }
+const root: Anthropic.MessageParam = { role: 'user', content: raw }
+const notice: Anthropic.MessageParam = { role: 'user', content: [
+  { type: 'text', text: 'The user turned Plan mode off.' },
+] }
+const usage = {
+  input_tokens: 7, output_tokens: 2,
+  cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+  cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+}
+const reply = (text: string): ModelResponse => ({
+  content: [{ type: 'text', text }], stop_reason: 'end_turn', usage,
+})
+const base = {
+  rootTask: raw, rootTaskIndex: 2,
+  messages: [{ role: 'user' as const, content: 'old task' }, context, root],
+  signal: new AbortController().signal,
+  system: [], tools: [], keepRecentTokens: 1,
+  pinned: [context],
+}
+
+test('root extraction skips mode, Skill and tool-result notices', () => {
+  assert.equal(readRootTask(root), raw)
+  assert.equal(readRootTask(notice), undefined)
+  assert.equal(readRootTask({ role: 'user', content: [{
+    type: 'text', text: '<loaded-skill>review</loaded-skill>',
+  }] }), undefined)
+  assert.equal(readRootTask({ role: 'user', content: [{
+    type: 'tool_result', tool_use_id: 'read', content: raw,
+  }] }), undefined)
+  const messages = [root, notice]
+  assert.equal(messages.findLastIndex((message) => readRootTask(message) !== undefined), 0)
+})
+
+test('two compactions keep the verbatim task and rebuild current context', async () => {
+  const first = await compactMessages({ ...base, callModel: async () => reply('summary one') })
+  const second = await compactMessages({
+    ...base,
+    messages: [...first.messages, { role: 'assistant', content: 'progress' }],
+    rootTaskIndex: first.rootTaskIndex,
+    callModel: async () => reply('summary two'),
+  })
+  assert.deepEqual(second.messages[second.rootTaskIndex], { role: 'user', content: raw })
+  assert.equal(second.messages.filter((message) => readRootTask(message) === raw).length, 1)
+  assert.match(JSON.stringify(second.messages), /clock=current/)
+})
+
+test('the real loop accepts separate context and root messages', async () => {
+  let calls = 0
+  const result = await runAgent({
+    ...base, env: {} as ExecutionEnv,
+    afterToolCall: async (_context, result) => result,
+    compaction: { contextWindow: 1_000, reserveTokens: 100, keepRecentTokens: 1 },
+    countInputTokens: async ({ messages }) =>
+      messages[0]?.content === 'Restore this compacted session context before continuing.' ? 100 : 950,
+    callModel: async ({ messages }) => {
+      calls += 1
+      if (calls === 2) assert.equal(readRootTask(messages.at(-1)), raw)
+      return reply(calls === 1 ? 'summary' : 'done')
+    },
+  })
+  assert.equal(result.reason, 'done')
+  assert.equal(calls, 2)
+  assert.equal(result.usageDelta.inputTokens, 14)
+  assert.equal(result.messages.filter((message) => readRootTask(message) === raw).length, 1)
+})
+```
+
+## 已验证的边界
+
+- **简单最近 N 条切断 tool_use / tool_result**。cut 枚举阶段排除 tool_result 起点；配对 fixture 守住。
+- **半截 summary 进入 messages**。只接受 `end_turn` + 非空 text；其余 stop reason table 全拒绝。
+- **summary 误调用工具或污染终端**。工具定义仍在请求里，改由 `SUMMARY_INSTRUCTION` 里的一句话约束；`stop_reason !== 'end_turn'` 与空 summary 两道门兜底；delta 空处理。
+
+## 章末修正：差分状态必须以当前值重建
+
+第 11 章改成在消息里追加差分（message-side diff）之后，compaction 多了一条不变量：
+
+1. 被压掉的旧消息，可能是当前 project/runtime 信息的唯一来源。
+2. 下一轮如果“没有变化”，差分器不会重发。
+
+所以 pinned 消息不能只保留 Skill，它必须从当前快照强制渲染出完整的值。
+
+要记住的一点：事件差分适合追加日志；恢复点必须保存 materialized state（把所有变化合并后的完整当前状态），不能把“空 diff”当成当前状态。

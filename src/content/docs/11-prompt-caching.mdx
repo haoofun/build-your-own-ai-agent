@@ -1,0 +1,430 @@
+---
+title: '11 · prompt caching：稳定前缀与差分上下文'
+description: '固定 system 缓存断点，把项目与运行时快照按变化追加到消息，并用 usage 区分缓存读取与新增尾部写入'
+---
+
+第 10 章已经能数清每次请求有多少输入 token。但每次请求仍然会把 tools、system 和历史消息完整重发一遍。
+
+本章做两件事：
+
+1. 启用 prompt caching（提示词缓存）。
+2. 修正第 06 章留下的结构：**system 只放跨会话都不变的基础行为；项目指令和运行环境放进 messages，并且只在变化时追加。**
+
+先说清楚缓存能做什么、不能做什么：
+
+- 能做的：重复的前缀算钱更便宜，第一个 token 返回得更快。
+- 不能做的：减少模型看到的 token。context window 里的 token 一个也不会少。
+- 真正减少 token，要等下一章的压缩（compaction）。
+
+## 能力边界与控制流
+
+```text
+tools
+  → constant system [explicit breakpoint]
+  → existing messages
+  → changed context message（project / runtime blocks）
+  → current user message [automatic caching]
+
+first prompt: project + runtime + user text
+unchanged next prompt: user text only
+project changed: project replacement + user text
+runtime changed: runtime replacement + user text
+```
+
+请求同时用两层缓存：
+
+- system 的最后一块带显式的 `cache_control`，也就是一个缓存断点（breakpoint）。它保护 tools 和基础指令这段前缀。
+- 请求顶层开启 automatic caching（自动缓存）。它让断点跟着 messages 的末尾往后移。
+
+匹配规则：Anthropic 按 tools → system → messages 的顺序匹配缓存。前面任何一个字节变了，后面的前缀都匹配不上。
+
+最低可缓存长度、TTL（缓存有效期）和支持的模型，都会随模型变化。实测前以 [Anthropic prompt caching 文档](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) 为准。
+
+第 06 章把 `CLAUDE.md`、cwd、平台、shell、时间和 Git status 都拼进了 system。没有缓存时，这样写很直观。加上缓存后，出现了两个问题：
+
+1. Git status 或时间一变，system 后面整段消息的缓存都会失效。而且 API 不会把这当成错误报出来。
+2. 如果改成每轮把这些字段完整搬进 user message，历史里会堆积很多几乎一样的快照，浪费窗口。
+
+本章改用差分快照：
+
+- 每轮仍然重新读取环境，保证信息是新的。
+- 只有渲染出来的结果和上次不同，才追加一个替换块。
+
+所以这里说的“稳定”，不是永远不变，而是：**没变化时不重复出现；有变化时，明确生成一条新的事实。**
+
+| 方案 | 信息新不新 | 缓存与上下文的代价 | 本章选择 |
+|---|---|---|---|
+| 启动时冻结全部环境 | 会话中途可能过期 | system 不变；只付一次 token | 否 |
+| 每轮追加完整快照 | 始终最新 | system 不变；重复的快照一直占着窗口 | 否 |
+| 每轮读取、只追加变化 | 始终最新 | system 不变；只为变化的部分付 token | 是 |
+
+Codex 也是这个思路：先取得环境快照，再把变化写成消息。这里借鉴的是“按状态差分”这个思路，没有照搬它的内部消息格式。源码可以在 [Codex 的 world-state context 实现](https://github.com/openai/codex/blob/main/codex-rs/core/src/context/world_state/agents_md.rs) 核对。
+
+把项目规则放进 messages，不是本项目独有的降级做法。2026-09-30 核对过：
+
+- [OpenAI Codex prompting guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide#using-agentsmd) 把 `AGENTS.md` 作为 user 角色的消息。
+- [Claude Code memory 文档](https://code.claude.com/docs/en/memory#claude-isnt-following-my-claudemd) 也写明，`CLAUDE.md` 作为 system 之后的 user 消息发送。
+- 不过，[Claude Code 术语表](https://code.claude.com/docs/en/glossary#system-reminder) 说明，部分模型的 system reminder 用的是真正的 system 角色。所以不能说所有版本、所有模型的消息结构都一样。
+
+和第 06 章把规则放在 system 相比，本章确实改变了规则的角色。这会不会影响模型遵守规则、完成任务，还需要单独验证。缓存测试证明不了这一点。
+
+## 完整代码增量
+
+这一章的代码基于第 10 章的 checkpoint（冻结的代码版本）。`code/src` 已经是本章结束时的状态：`tsc` 没有报错，`npm test` 46 项全部通过。下面是完整的改动。
+
+### 1. 让模型请求共享同一套缓存形状
+
+`src/model.ts` 把 system 改成 block 数组。主请求的参数由一个纯函数生成，所以测试能直接检查断点的位置，不需要联网：
+
+```ts title="src/model.ts"
+export type SystemPrompt = Anthropic.TextBlockParam[]
+
+export type ModelRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: SystemPrompt
+  signal: AbortSignal
+  onTextDelta(delta: string): void
+  onRetry?(retry: ModelRetry): void
+}
+
+export type TokenCountRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: SystemPrompt
+  signal: AbortSignal
+}
+
+export function buildMessageParams(
+  request: ModelRequest,
+): Anthropic.MessageStreamParams {
+  return {
+    model: MODEL,
+    max_tokens: 8192,
+    system: request.system,
+    messages: request.messages,
+    tools: request.tools,
+    cache_control: {
+      type: 'ephemeral',
+      ttl: '5m',
+    },
+    tool_choice: {
+      type: 'auto',
+      disable_parallel_tool_use: false,
+    },
+  }
+}
+
+export const callModelAnthropic: CallModel = async (
+  request,
+) => {
+  const stream = client.messages.stream(
+    buildMessageParams(request),
+    { signal: request.signal },
+  )
+  stream.on('text', request.onTextDelta)
+  const message = await stream.finalMessage()
+
+  return {
+    content: message.content,
+    stop_reason: message.stop_reason,
+    usage: readUsage(message.usage),
+  }
+}
+```
+
+数 token 时，仍然传同样的 tools、system 和 messages。
+
+- `cache_control` 不影响 token 数量。
+- 缓存实际写了多少、读了多少，只能看 Messages API 返回的 usage。
+- 不能从 countTokens 的结果推断有没有命中。
+
+### 2. system 固定，环境变成可比较快照
+
+`src/system.ts` 保留原有的读取、截断和错误处理函数，重新组织了对外的接口：
+
+```ts title="src/system.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { SystemPrompt } from './model.js'
+
+export type RuntimeInfo = {
+  cwd: string
+  platform: string
+  shell: string
+  localDate: string
+  timeZone: string
+}
+
+export type ContextSnapshot = {
+  projectInstructions: string
+  runtimeContext: string
+}
+
+export function readRuntimeInfo(): RuntimeInfo {
+  const timeZone = Intl.DateTimeFormat()
+    .resolvedOptions().timeZone
+
+  return {
+    cwd: process.cwd(),
+    platform: process.platform,
+    shell: process.env.SHELL ?? '(unknown)',
+    localDate: new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date()),
+    timeZone,
+  }
+}
+
+export function buildSystemPrompt(): SystemPrompt {
+  return [{
+    type: 'text',
+    text: BASE_INSTRUCTIONS,
+    cache_control: {
+      type: 'ephemeral',
+      ttl: '5m',
+    },
+  }]
+}
+
+function renderProjectInstructions(
+  content: string | undefined,
+): string {
+  const body = content ??
+    `No ${PROJECT_INSTRUCTIONS_FILE} file was found.`
+
+  return `<project-instructions source="${PROJECT_INSTRUCTIONS_FILE}">
+This block replaces every earlier project-instructions block.
+${body}
+</project-instructions>`
+}
+
+function renderRuntimeContext(
+  runtime: RuntimeInfo,
+  gitStatus: string,
+): string {
+  return `<runtime-context>
+This block replaces every earlier runtime-context block.
+Current working directory: ${runtime.cwd}
+Platform: ${runtime.platform}
+Shell: ${runtime.shell}
+Local date: ${runtime.localDate}
+Time zone: ${runtime.timeZone}
+
+Git status:
+${gitStatus}
+</runtime-context>`
+}
+
+export async function readContextSnapshot(
+  env: ExecutionEnv,
+  runtime: RuntimeInfo = readRuntimeInfo(),
+  signal: AbortSignal = NEVER_ABORTED,
+): Promise<ContextSnapshot> {
+  const [instructions, gitStatus] = await Promise.all([
+    readProjectInstructions(env, runtime.cwd, signal),
+    readGitStatus(env, runtime.cwd, signal),
+  ])
+
+  return {
+    projectInstructions:
+      renderProjectInstructions(instructions),
+    runtimeContext:
+      renderRuntimeContext(runtime, gitStatus),
+  }
+}
+
+export function contextUpdateBlocks(
+  previous: ContextSnapshot | undefined,
+  next: ContextSnapshot,
+): Anthropic.TextBlockParam[] {
+  const blocks: Anthropic.TextBlockParam[] = []
+
+  if (
+    previous?.projectInstructions !==
+    next.projectInstructions
+  ) {
+    blocks.push({
+      type: 'text',
+      text: next.projectInstructions,
+    })
+  }
+
+  if (previous?.runtimeContext !== next.runtimeContext) {
+    blocks.push({
+      type: 'text',
+      text: next.runtimeContext,
+    })
+  }
+
+  return blocks
+}
+```
+
+这段代码有三个设计点。
+
+**时间只记日期和时区**，不用每秒都在变的时间戳：
+
+- coding agent 通常需要知道“今天”是哪天，用来理解日志和版本。
+- 它很少需要 system 里注入的、精确到秒的时间。需要精确时间时，应该调用工具。
+- 这样做减少了没意义的差分，也避免把一个很快就过时的时刻，伪装成一直有效的当前时间。
+
+**删除 `CLAUDE.md` 也算一次变化**。所以“文件不存在”要渲染成一个固定的字符串，不能用 `undefined` 直接跳过。
+
+**每个更新块都写明“替换之前的同类块”**。否则模型同时看到好几份 Git status，没办法可靠地分辨哪份是新的。
+
+### 3. CLI 只提交发生变化的块
+
+`src/cli.ts` 在会话外面保存上一次的快照。每次用户输入时：
+
+1. 先读取新快照。
+2. 和上一次比较，有变化就追加一条装着变化块的 user 消息。
+3. 用户的原话单独作为一条 user 消息。
+
+连着两条 user 消息，对 Messages API 是合法的。这样分开放，下一章就能原样找到用户的根任务（root task），不用从混在一起的内容里猜哪一段才是用户的要求：
+
+```ts title="src/cli.ts"
+import {
+  buildSystemPrompt,
+  contextUpdateBlocks,
+  readContextSnapshot,
+  type ContextSnapshot,
+} from './system.js'
+
+const system = buildSystemPrompt()
+let contextSnapshot: ContextSnapshot | undefined
+
+// readline loop 内
+const nextSnapshot = await readContextSnapshot(
+  nodeEnv,
+  undefined,
+  controller.signal,
+)
+const updates = contextUpdateBlocks(
+  contextSnapshot,
+  nextSnapshot,
+)
+const input = [
+  ...messages,
+  ...(updates.length === 0
+    ? []
+    : [{ role: 'user' as const, content: updates }]),
+  { role: 'user' as const, content: line },
+]
+
+const result = await runAgent({
+  messages: input,
+  system,
+  // 第 10 章的其余参数不变
+})
+
+messages = result.messages
+contextSnapshot = nextSnapshot
+```
+
+`contextSnapshot` 和 `messages` 一起，在 run 返回以后才更新。否则会出现一种不一致：比较的基准已经更新了，对应的消息却没有留在历史里。
+
+- 第一次没有上一次的快照，所以变化消息里有两块。
+- 之后如果项目文件、日期、目录和 Git status 都没变，这一轮只追加用户原话。
+
+`runAgent` 只把 `system` 的类型改成了 `SystemPrompt`。它不读项目文件，不理解缓存断点，也不维护差分状态。这些仍然由 CLI 在会话这一层负责。
+
+## 自动化测试与故障注入
+
+自动化测试要守住两组不同的规则。
+
+`cache.test.ts` 检查请求的形状：
+
+- system 只有一个显式断点；
+- 请求顶层开启了 automatic caching；
+- `max_tokens` 是 8192；
+- usage 里的普通输入、缓存读取、缓存写入三类，继续分开累计。
+
+`system.test.ts` 检查差分在各种情况下的结果：
+
+| 场景 | 应追加的块 |
+|---|---|
+| 首次快照 | project + runtime |
+| 完全相同 | 0 |
+| 只改 Git status | runtime |
+| 只改日期或时区 | runtime |
+| 只改 `CLAUDE.md` | project |
+| 新建或删除 `CLAUDE.md` | project |
+| 换 cwd | 通常 project + runtime |
+| 项目文件超过长度上限 | 截断结果固定；相同输入不重复追加 |
+| 读取前 signal 已取消 | 抛出同一个取消原因，不产出快照 |
+
+最关键的两个纯函数测试：
+
+```ts title="src/system.test.ts"
+test('emits no context blocks for an unchanged snapshot', () => {
+  const snapshot = {
+    projectInstructions: '<project>same</project>',
+    runtimeContext: '<runtime>same</runtime>',
+  }
+
+  assert.deepEqual(
+    contextUpdateBlocks(snapshot, snapshot),
+    [],
+  )
+})
+
+test('emits only the changed context kind', () => {
+  const previous = {
+    projectInstructions: '<project>same</project>',
+    runtimeContext: '<runtime>clean</runtime>',
+  }
+  const next = {
+    ...previous,
+    runtimeContext: '<runtime>modified</runtime>',
+  }
+
+  assert.deepEqual(
+    contextUpdateBlocks(previous, next),
+    [{ type: 'text', text: next.runtimeContext }],
+  )
+})
+```
+
+### 真实缓存探针：该证明什么
+
+mock（假的模型响应）只能证明请求结构是对的，不能证明 provider（模型服务商）真的命中了缓存。
+
+真实探针的做法：
+
+- 请求长度要超过目标模型的最低缓存长度。
+- 在同一个 TTL 内，依次发三组请求。每组的历史都按同样的方式增长：
+  1. 旧结构组：每次都把 project + runtime 拼进 system。
+  2. 完整刷新组：system 不变，但每次都完整追加 project + runtime。
+  3. 差分组：system 不变，第一轮追加完整快照，之后只追加变化的块。
+- 三组都按同样的顺序调用：第一轮 → 环境不变 → 只改 Git status。
+- 每次记录普通输入、缓存读取、缓存写入、输出 token 和价格。
+
+怎么判断结果：
+
+- 错误的标准：“第二轮 `cache_creation_input_tokens` 必须为 0”。automatic caching 会继续缓存新追加的 assistant / user 消息，所以正常对话里也会有缓存写入。
+- 正确的标准：
+  1. 差分组在环境不变的那一轮，没有再写入 project / runtime 那部分 token。
+  2. `cache_read_input_tokens` 随着能复用的历史一起增长。
+  3. 新的缓存写入，只对应新追加的末尾部分。
+- 最后改掉 system 开头的一个字符，确认后面的旧前缀不再命中。
+
+参考实现曾用 Haiku 4.5 做过两次请求的合成冒烟测试。第一次写入 9,195 个缓存 token，第二次读取这 9,195 个 token，另外写入 35 个。探针特意补足了可缓存前缀的长度。上面的三组对照可以用来进一步比较不同的上下文组织方式。
+
+## 已验证的边界
+
+- **会变的项目信息和环境放在 system 里，悄悄破坏了后面的缓存**。system 缩成一个没有参数的常量；项目和运行环境改成放在消息里的差分快照。`cache.test.ts` 断言整个请求只有一个显式断点。
+- **每轮完整的运行环境块在历史里重复堆积**。比较渲染后的快照，只追加变化的那一类。`system.test.ts` 的「两次相同读取产生 0 个块」覆盖这条。
+
+## 章末修正：缓存设计本质上是状态同步
+
+这次修正对应四个知识点：
+
+1. 缓存能不能命中，由前缀的字节和请求配置一起决定。
+2. “当前状态”要做成可以比较的快照。
+3. 差分消息必须写清楚“它替换哪一块”。
+4. 验收缓存时，要看各类 token 分别有多少，不能把 `cache_creation = 0` 当目标。
+
+检查缓存时分别读创建和读取字段，同时把两者算进上下文占用。

@@ -1,0 +1,1260 @@
+---
+title: '10 · 上下文账本：计数、真值与截断'
+description: '拆开累计成本与上下文真值，并用 afterToolCall 在工具输出进入 messages 前统一截断'
+---
+
+第 09 章已经能把一次 run 安全地跑完。但它回答不了两个最基本的问题：
+
+1. 这段会话一共花了多少钱？
+2. 下一次请求离上下文上限还有多远？
+
+还有一个更危险的问题：一次十万行的工具输出，会原样进入 `messages`。要等到下一轮，才发现窗口已经被撑满了。
+
+本章做三件事：
+
+1. 算清已经花了多少。
+2. 算清下一次请求还装不装得下。
+3. 限制工具送进来的文本：Read 要能继续往下翻页；其他大输出先只保留开头和结尾。
+
+## 能力边界与控制流
+
+```text
+next estimated input
+  = count_tokens(system + tools + current messages)
+  → 发送主请求前的水位估算
+
+last observed input
+  = input_tokens + cache_read_input_tokens + cache_creation_input_tokens
+  → 上一次已经完成的主请求真值
+
+usage ledger
+  = 每次已完成请求的各价格桶累计
+  → 成本账本，不拿来判断窗口余量
+
+Read → 按行与字符预算分页 → afterToolCall 兜底 → messages
+其他工具 → afterToolCall → head / tail 截断 + 省略计数 → messages
+```
+
+这三个数不能互相替代：
+
+- 账本跨请求只增不减。
+- 上下文长度在压缩之后可能突然下降。
+- `count_tokens` 接收的 system、tools 和 messages，和 Messages API 一样，适合在发请求前预判。
+
+关于 `count_tokens`，还要知道两点：
+
+- 官方明确说它的结果是估算值，最终的 usage 仍可能有少量差别。
+- 它本身是一次网络请求，有自己独立的限流。它不是一个能在本地精确复刻 Claude tokenizer（把文本切成 token 的程序）的免费函数。
+
+### 为什么不写一个 `characters / 4`
+
+字符数除以 4，算不准 token 数。原因有两个：
+
+1. BPE token 数取决于模型的 tokenizer。BPE 是一种把文本切成 token 的算法，不同模型切法不同。
+2. 输入里不只有文字。system、工具 schema、图片和协议包装都会占输入。
+
+字符估算可以在第 12 章用来挑一个大概的切分位置，但不能可靠地判断请求是否接近窗口上限。
+
+本章的做法是：
+
+- 用官方的 `count_tokens`，估算整个请求的输入。
+- 用实际响应里的 usage，看真实值。
+
+超过阈值时阻止请求、或者自动压缩，本章都还没做。
+
+还要分清两种“超窗”：
+
+1. **input 本身**已经超过窗口：API 仍然返回 400。
+2. input 放得下，但 input 加上请求里的 `max_tokens` 超过窗口：Claude 4.5 及更新的模型可能先接受请求。生成到边界时，以 `stop_reason: model_context_window_exceeded` 结束。
+
+本章仍然在请求前主动计数。这个 stop reason 只是最后一道失败信号，不能代替请求前的预算检查。
+
+### 窗口没满，agent 也可能先变蠢
+
+装不装得下，只是第一层问题。
+
+任务跑久了，旧的工具输出、失败过的尝试、无关的支线信息会越积越多。真正有用的约束被这些内容冲淡了。就算离 200k 的上限还远，模型查找信息和做决定的质量也可能先下降。
+
+这里把这种风险叫作 **context rot**：内容还装得下，但关键信息更难找到、更难用上。
+
+所以目标不是把窗口塞满，而是让当前任务需要的信息占更大的比例。“放什么”和“放多少”一样重要。
+
+本 Part 不把 context rot 当成已经证明的项目结论，一个个例（anecdote）证明不了它。第六部分还要用固定的任务集，比较开关前后的成功率。
+
+它现在的作用是设计前提，解释了为什么要分几步处理，而不是等窗口报满再说：
+
+1. 第 10 章先截掉明显的噪声。
+2. 第 12 章压缩旧历史。
+3. 第四部分用子 agent 把搜索过程隔离出去。
+
+Haiku 4.5 自带 context awareness（模型能感知自己的上下文用量）：
+
+- API 会在 system 里注入 `<budget:token_budget>200000</budget:token_budget>`。
+- 每次工具调用之后，再用 `<system_warning>` 告诉模型已经用了多少、还剩多少 token。
+
+模型可以据此调整工作节奏。但这些标签不是客户端的硬限制，也不会帮你删历史。**模型知道预算，裁剪仍然是 runtime 的责任。**
+
+### 上下文太长，不只有 compaction 一个答案
+
+上下文接近上限时，先看 token 花在了哪里、哪些信息可以丢，再选处理方式：
+
+| 手段 | 主要作用 | 代价与本书取舍 |
+|---|---|---|
+| 大输出截断 | 工具结果进历史前局部减量 | 最便宜，但只保留 head / tail；本章实现 |
+| tool-result clearing | 删除已经过期的旧工具结果 | 适合工具密集任务，但会丢原始证据并使相应 cache 前缀失效；官方能力仍是 beta，本书不实现，也不把“ROI 更高”冒充实测 |
+| prompt caching | 降低稳定前缀的重算价格与延迟 | 不减少窗口占用；第 11 章实现 |
+| compaction | 用 summary 全局改写旧历史 | 能保留语义轮廓，但多一次付费采样且有损、非确定；第 12 章实现 |
+| Session / memory | 把状态移到进程外，供以后恢复或按需取回 | 本书第 13 章全量恢复 Session，因此解决连续性而非当前窗口减量；选择性 memory 延后 |
+| 子 agent 隔离 | 让搜索中间过程不进入主 messages | 主上下文更干净，但新增结果校验、usage 上卷和调试成本；第四部分实现 |
+
+表里有几个词：
+
+- head / tail：输出的开头和结尾。
+- tool-result clearing：清掉旧的工具结果。
+- compaction：把旧历史压缩成一段摘要。
+- usage 上卷：把子 agent 的用量加到上层的账里。
+
+这些手段可以组合。本 Part 的顺序是：先截断，再缓存，必要时压缩，最后存盘。
+
+没选其他方案，不是因为它们没用。而是因为它们分别属于另外的问题：有的是 provider 的 beta 功能，有的是跨会话检索，有的是下一阶段的任务隔离。
+
+## 先让 Read 能读到下一页
+
+假设文件中间有一行要改，但 Read 返回的内容只剩开头和结尾。再读一次，还是这两段。
+
+模型拿不到中间的原文，就没法给 `edit_file` 一个可靠的 `old_string`。
+
+给 Read 加上 `offset` 和 `limit`，它就能要指定的行。下面用一个五行的文件演示，故意每次只读三行，这样一屏就能看完翻页的过程。
+
+工具结果是由后面的 formatter 生成的。调用参数是写好的示例，不代表模型已经自己学会了翻页。
+
+```text title="read-pages"
+tool_use> read_file: {"path":"prices.ts","offset":1,"limit":3}
+tool_result> 1	export function price(amount: number) {
+2	  const discount = 0.1
+3	  const total = amount * (1 - discount)
+[file: 5 lines; returned 1-3. Continue with offset=4. Line numbers and truncation notices are not file content.]
+
+tool_use> read_file: {"path":"prices.ts","offset":4,"limit":3}
+tool_result> 4	  return total
+5	}
+[file: 5 lines; returned 4-5. End of file. Line numbers and truncation notices are not file content.]
+```
+
+第一条结果直接告诉模型：下一次用 `offset=4`。如果只想看中间的折扣计算，也可以传 `offset=2, limit=2`。
+
+准备编辑时，要去掉左边的行号和 tab，`old_string` 里只放文件的正文。
+
+截至 2026-09-08，Claude Code 官方对 Read 的说明是：
+
+- 输出带行号。
+- 整个文件超出 token 上限时，返回第一页，并加上 `PARTIAL view` 提示，之后用 `offset` / `limit` 继续读。
+- 明确指定了范围、仍然超限时，报错。
+
+它没有承诺当前版本统一默认读 2000 行。[Read 行为](https://code.claude.com/docs/en/tools-reference#read-tool-behavior)
+
+Codex 公开过的历史实现也可以作参照。`rust-v0.101.0` 版本的 `read_file`：
+
+- offset 从 1 开始计数。
+- 默认读 2000 行。
+- 另外限制单行显示的长度。
+
+这里只引用这个已发布版本的 handler，不代表所有 Codex 模型现在都用这个工具。[版本化源码](https://github.com/openai/codex/blob/rust-v0.101.0/codex-rs/core/src/tools/handlers/read_file.rs)
+
+默认最多读 2000 行，但只限制行数还不够。如果每行 40 个字符，加上行号，一页就接近 9 万字符。这样仍然会被全局的 20,000 字符截断器挖掉中间。
+
+所以每一页还要限制在 18,000 个 JavaScript 字符单位以内。快到上限时，在某一行的末尾停下，并在结尾写明实际返回的范围和下一次的 offset。这样翻页提示也能保留下来。
+
+还有一种文件：整份压缩过的 JS 只有一行。按行分页对它没用。本版对单行只显示前 2000 个字符，并标出省略了多少。要看后半段，还是得去找没压缩的源文件，或者在允许执行命令时提取一段出来。
+
+这也是一个明确的限制：下一页不会补回被截掉的行内内容。带省略标记的文本，不能拿去做精确替换。
+
+普通的 CRLF 文件，会保留正文里的 `\r`。这样不会把读取时的换行转换，误当成文件的原文。
+
+## 完整代码增量
+
+先新建 `src/read-page.ts`。它只裁剪模型能看到的文本，不改读磁盘的接口。
+
+当前仍然是先把整个文件读进内存，再分页。所以它解决的是上下文的大小，没有解决超大文件占用进程内存的问题。
+
+```ts title="src/read-page.ts"
+export const READ_MAX_LINES = 2_000
+export const READ_MAX_CHARS = 18_000
+const MAX_LINE_CHARS = 2_000
+const FOOTER_RESERVE = 600
+
+export function readPositiveInteger(
+  value: unknown,
+  fallback: number,
+  name: string,
+): number {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${name} must be a positive safe integer`)
+  }
+  return value
+}
+
+export function formatReadPage(
+  content: string,
+  offset = 1,
+  limit = READ_MAX_LINES,
+): string {
+  readPositiveInteger(offset, 1, 'offset')
+  readPositiveInteger(limit, READ_MAX_LINES, 'limit')
+  // 按 LF 计行；保留 CR，使 CRLF 文件的正文仍可用于精确替换。
+  const lines = content === '' ? [] : content.split('\n')
+  if (content.endsWith('\n')) lines.pop()
+  const total = lines.length
+  if (total === 0) return '[empty file: 0 lines]'
+  if (offset > total) return `[EOF: file has ${total} lines; offset=${offset}]`
+
+  const output: string[] = []
+  let chars = 0
+  let index = offset - 1
+  const end = Math.min(total, index + Math.min(limit, READ_MAX_LINES))
+  for (; index < end; index += 1) {
+    const line = lines[index]!
+    let visible = line
+    if (line.length > MAX_LINE_CHARS) {
+      let cut = MAX_LINE_CHARS
+      // 不在 UTF-16 代理对中间切开字符。
+      const last = line.charCodeAt(cut - 1)
+      if (last >= 0xd800 && last <= 0xdbff) cut -= 1
+      visible = line.slice(0, cut) +
+        ` [line truncated: ${line.length - cut} UTF-16 units omitted]`
+    }
+    const numbered = `${index + 1}\t${visible}`
+    if (chars + numbered.length + 1 > READ_MAX_CHARS - FOOTER_RESERVE) break
+    output.push(numbered)
+    chars += numbered.length + 1
+  }
+  const footer = `[file: ${total} lines; returned ${offset}-${index}. ` +
+    (index < total ? `Continue with offset=${index + 1}.` : 'End of file.') +
+    ' Line numbers and truncation notices are not file content.]'
+  return output.join('\n') + '\n' + footer
+}
+```
+
+修改 `src/tools.ts` 里现有的 Read definition 和 `prepareReadFile`，其他工具沿用第 09 章。schema 里的描述是写给模型看的，`prepare` 仍然要自己校验：
+
+```ts title="src/tools.ts"
+import { formatReadPage, readPositiveInteger, READ_MAX_LINES } from './read-page.js'
+
+// tools 数组中，替换原来的 read_file 条目：
+{
+  definition: {
+    name: 'read_file',
+    description: 'Read a numbered page of a UTF-8 text file. Use offset/limit to inspect a range; follow the returned continuation offset. Line numbers and truncation notices are not file content: omit them from edit_file.old_string. Very long lines are incomplete.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path relative to the working directory.' },
+        offset: { type: 'integer', minimum: 1, description: '1-based starting line; default 1.' },
+        limit: { type: 'integer', minimum: 1, description: 'Maximum requested lines; capped at 2000 and the page character budget.' },
+      },
+      required: ['path'],
+    },
+  },
+  prepare: prepareReadFile,
+},
+
+export function prepareReadFile(input: unknown): PreparedToolCall {
+  const args = asObject(input)
+  const filePath = stringField(args, 'path')
+  const offset = readPositiveInteger(args.offset, 1, 'offset')
+  const limit = Math.min(readPositiveInteger(args.limit, READ_MAX_LINES, 'limit'), READ_MAX_LINES)
+  return {
+    execute: async (env, signal) => success(
+      formatReadPage(await env.readFile(filePath, signal), offset, limit),
+    ),
+  }
+}
+```
+
+现在，Read 的正常结果不会再被本章默认的通用截断器挖空。如果 host 另外调低了全局预算，必须同时调低页面预算。
+
+Bash、Grep 和以后接入的 MCP，仍然主要靠通用截断来保护。所以不能因为 Read 有了分页，就删掉 `afterToolCall`。
+
+新建 `src/usage.ts`。账本分四类记：普通 input、cache read、cache creation、output。cache creation 再按 TTL（缓存有效期）分开记，否则第 11 章没法准确算钱：
+
+```ts title="src/usage.ts"
+import type { ModelUsage } from './model.js'
+
+export type Usage = {
+  inputTokens: number
+  outputTokens: number
+  cacheReadInputTokens: number
+  cacheCreationInputTokens: number
+  cacheCreation5mInputTokens: number
+  cacheCreation1hInputTokens: number
+}
+
+export const EMPTY_USAGE: Usage = {
+  inputTokens: 0,
+  outputTokens: 0,
+  cacheReadInputTokens: 0,
+  cacheCreationInputTokens: 0,
+  cacheCreation5mInputTokens: 0,
+  cacheCreation1hInputTokens: 0,
+}
+
+export function emptyUsage(): Usage {
+  return { ...EMPTY_USAGE }
+}
+
+export function observedInputTokens(
+  usage: ModelUsage,
+): number {
+  return usage.input_tokens +
+    usage.cache_read_input_tokens +
+    usage.cache_creation_input_tokens
+}
+
+export function addModelUsage(
+  total: Usage,
+  usage: ModelUsage,
+): void {
+  total.inputTokens += usage.input_tokens
+  total.outputTokens += usage.output_tokens
+  total.cacheReadInputTokens +=
+    usage.cache_read_input_tokens
+  total.cacheCreationInputTokens +=
+    usage.cache_creation_input_tokens
+  total.cacheCreation5mInputTokens +=
+    usage.cache_creation.ephemeral_5m_input_tokens
+  total.cacheCreation1hInputTokens +=
+    usage.cache_creation.ephemeral_1h_input_tokens
+}
+
+export function mergeUsage(
+  left: Usage,
+  right: Usage,
+): Usage {
+  return {
+    inputTokens: left.inputTokens + right.inputTokens,
+    outputTokens: left.outputTokens + right.outputTokens,
+    cacheReadInputTokens:
+      left.cacheReadInputTokens + right.cacheReadInputTokens,
+    cacheCreationInputTokens:
+      left.cacheCreationInputTokens +
+      right.cacheCreationInputTokens,
+    cacheCreation5mInputTokens:
+      left.cacheCreation5mInputTokens +
+      right.cacheCreation5mInputTokens,
+    cacheCreation1hInputTokens:
+      left.cacheCreation1hInputTokens +
+      right.cacheCreation1hInputTokens,
+  }
+}
+
+const HAIKU_45_USD_PER_MILLION = {
+  input: 1,
+  output: 5,
+  cacheRead: 0.1,
+  cacheCreation5m: 1.25,
+  cacheCreation1h: 2,
+} as const
+
+export function estimateCostUsd(usage: Usage): number {
+  const knownCacheCreation =
+    usage.cacheCreation5mInputTokens +
+    usage.cacheCreation1hInputTokens
+  const unclassifiedCacheCreation = Math.max(
+    0,
+    usage.cacheCreationInputTokens - knownCacheCreation,
+  )
+
+  return (
+    usage.inputTokens * HAIKU_45_USD_PER_MILLION.input +
+    usage.outputTokens * HAIKU_45_USD_PER_MILLION.output +
+    usage.cacheReadInputTokens *
+      HAIKU_45_USD_PER_MILLION.cacheRead +
+    usage.cacheCreation5mInputTokens *
+      HAIKU_45_USD_PER_MILLION.cacheCreation5m +
+    usage.cacheCreation1hInputTokens *
+      HAIKU_45_USD_PER_MILLION.cacheCreation1h +
+    // 当前客户端下一章只写 5m cache；旧响应若没有 TTL
+    // breakdown，按 5m 计，不把这部分成本悄悄漏掉。
+    unclassifiedCacheCreation *
+      HAIKU_45_USD_PER_MILLION.cacheCreation5m
+  ) / 1_000_000
+}
+```
+
+替换 `src/model.ts`。`ModelUsage` 只取本项目认识的 usage 字段，以后 SDK 加了新字段，runtime 也不会崩。`countInputTokensAnthropic` 和主请求用同一个模型、同样的请求结构：
+
+```ts title="src/model.ts"
+import Anthropic from '@anthropic-ai/sdk'
+
+export const MODEL = 'claude-haiku-4-5'
+const client = new Anthropic({ maxRetries: 0 })
+
+export type ModelUsage = {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+  cache_creation: {
+    ephemeral_5m_input_tokens: number
+    ephemeral_1h_input_tokens: number
+  }
+}
+
+export type ModelResponse = {
+  content: Anthropic.ContentBlockParam[]
+  stop_reason: Anthropic.StopReason | null
+  usage: ModelUsage
+}
+
+export type ModelRetry = {
+  attempt: number
+  delayMs: number
+  error: string
+}
+
+export type ModelRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: string
+  signal: AbortSignal
+  onTextDelta(delta: string): void
+  onRetry?(retry: ModelRetry): void
+}
+
+export type TokenCountRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: string
+  signal: AbortSignal
+}
+
+export type CallModel = (
+  request: ModelRequest,
+) => Promise<ModelResponse>
+
+export type CountInputTokens = (
+  request: TokenCountRequest,
+) => Promise<number>
+
+function readUsage(usage: Anthropic.Usage): ModelUsage {
+  return {
+    input_tokens: usage.input_tokens,
+    output_tokens: usage.output_tokens,
+    cache_read_input_tokens:
+      usage.cache_read_input_tokens ?? 0,
+    cache_creation_input_tokens:
+      usage.cache_creation_input_tokens ?? 0,
+    cache_creation: {
+      ephemeral_5m_input_tokens:
+        usage.cache_creation?.ephemeral_5m_input_tokens ?? 0,
+      ephemeral_1h_input_tokens:
+        usage.cache_creation?.ephemeral_1h_input_tokens ?? 0,
+    },
+  }
+}
+
+export const callModelAnthropic: CallModel = async (
+  request,
+) => {
+  const stream = client.messages.stream(
+    {
+      model: MODEL,
+      max_tokens: 8192,
+      system: request.system,
+      messages: request.messages,
+      tools: request.tools,
+      tool_choice: {
+        type: 'auto',
+        disable_parallel_tool_use: false,
+      },
+    },
+    { signal: request.signal },
+  )
+
+  stream.on('text', request.onTextDelta)
+  const message = await stream.finalMessage()
+
+  return {
+    content: message.content,
+    stop_reason: message.stop_reason,
+    usage: readUsage(message.usage),
+  }
+}
+
+export const countInputTokensAnthropic: CountInputTokens =
+  async (request) => {
+    const result = await client.messages.countTokens(
+      {
+        model: MODEL,
+        system: request.system,
+        messages: request.messages,
+        tools: request.tools,
+      },
+      { signal: request.signal },
+    )
+
+    return result.input_tokens
+  }
+```
+
+新建 `src/context.ts`。要注意三点：
+
+- 截断只作用于发给模型的 `content`；`details` 仍然可以交给终端的 renderer 显示。
+- 截断标记同时写出省略了多少字符、多少行，模型才知道拿到的不是完整内容。
+- 文件最后导出的 `truncateToolCallResult`，正好符合本章新增的 `AfterToolCall` 类型。
+
+```ts title="src/context.ts"
+import type { AfterToolCall } from './agent.js'
+
+const DEFAULT_MAX_TOOL_RESULT_CHARS = 20_000
+
+function newlineCount(value: string): number {
+  return value.match(/\n/g)?.length ?? 0
+}
+
+export function truncateToolResult(
+  content: string,
+  maxChars = DEFAULT_MAX_TOOL_RESULT_CHARS,
+): string {
+  if (content.length <= maxChars) return content
+  if (maxChars < 200) {
+    throw new Error('maxChars must be at least 200')
+  }
+
+  // 为含精确省略计数的 marker 预留固定空间，保证返回值严格不超限。
+  const markerReserve = 160
+  const contentBudget = maxChars - markerReserve
+  const headLength = Math.floor(contentBudget * 0.6)
+  const tailLength = contentBudget - headLength
+  const omitted = content.slice(
+    headLength,
+    content.length - tailLength,
+  )
+  const marker =
+    `\n\n[tool output truncated: omitted ${omitted.length} characters` +
+    ` and ${newlineCount(omitted)} line breaks]\n\n`
+
+  if (marker.length > markerReserve) {
+    throw new Error('truncation marker exceeded its reserved space')
+  }
+
+  return content.slice(0, headLength) +
+    marker +
+    content.slice(content.length - tailLength)
+}
+
+export const truncateToolCallResult: AfterToolCall = async (
+  _context,
+  result,
+) => ({
+  ...result,
+  content: truncateToolResult(result.content),
+})
+```
+
+替换 `src/agent.ts`。和第 09 章相比，loop 有三处变化：
+
+1. 每次发主请求之前，调用 token counter。
+2. 主响应完成后，记录实际的 input 用量。
+3. 工具执行成功，或者抛错后被编码成 `ToolResult`，都统一再经过 `afterToolCall`。
+
+```ts title="src/agent.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { ExecutionEnv } from './env.js'
+import type {
+  CallModel,
+  CountInputTokens,
+  ModelRetry,
+} from './model.js'
+import type {
+  ApprovalRequest,
+  Tool,
+  ToolResult,
+  ToolVisibleResult,
+} from './tools.js'
+import type { AgentError } from './errors.js'
+import {
+  addModelUsage,
+  emptyUsage,
+  observedInputTokens,
+  type Usage,
+} from './usage.js'
+
+export type ContextWatermark = {
+  nextEstimatedInputTokens: number
+  lastObservedInputTokens?: number
+}
+
+export type RunOutcome =
+  | { reason: 'done' }
+  | { reason: 'max_turns' }
+  | { reason: 'aborted' }
+  | { reason: 'failed'; error: AgentError }
+
+export type RunResult = {
+  messages: Anthropic.MessageParam[]
+  usageDelta: Usage
+  context: ContextWatermark
+} & RunOutcome
+
+export type AgentEvent =
+  | { type: 'text_delta'; text: string }
+  | {
+      type: 'tool_start'
+      id: string
+      name: string
+      input: unknown
+    }
+  | {
+      type: 'tool_end'
+      id: string
+      name: string
+      result: ToolResult
+    }
+  | ({ type: 'model_retry' } & ModelRetry)
+  | ({ type: 'context_usage' } & ContextWatermark)
+  | {
+      type: 'run_end'
+      usageDelta: Usage
+      context: ContextWatermark
+    } & RunOutcome
+
+export type ToolCallContext = Readonly<{
+  id: string
+  name: string
+  input: unknown
+  approval?: ApprovalRequest
+}>
+
+export type BeforeToolCallResult =
+  | { action: 'continue' }
+  | { action: 'block'; reason: string }
+
+export type BeforeToolCall = (
+  context: ToolCallContext,
+  signal: AbortSignal,
+) => Promise<BeforeToolCallResult>
+
+export type AfterToolCall = (
+  context: ToolCallContext,
+  result: Readonly<ToolResult>,
+  signal: AbortSignal,
+) => Promise<ToolVisibleResult>
+
+type RunAgentOptions = {
+  messages: Anthropic.MessageParam[]
+  system: string
+  callModel: CallModel
+  countInputTokens: CountInputTokens
+  tools: Tool[]
+  env: ExecutionEnv
+  signal: AbortSignal
+  maxTurns?: number
+  onEvent?(event: AgentEvent): void
+  beforeToolCall?: BeforeToolCall
+  afterToolCall: AfterToolCall
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error)
+}
+
+function errorResult(
+  code: string,
+  message: string,
+): ToolResult {
+  return {
+    content: message,
+    isError: true,
+    error: { code, message },
+  }
+}
+
+async function executeToolCall(
+  toolUse: Anthropic.ToolUseBlockParam,
+  opts: RunAgentOptions,
+): Promise<ToolResult> {
+  if (opts.signal.aborted) {
+    return errorResult(
+      'TOOL_ABORTED',
+      'Tool call skipped because the run was cancelled.',
+    )
+  }
+
+  try {
+    const tool = opts.tools.find(
+      (candidate) =>
+        candidate.definition.name === toolUse.name,
+    )
+    if (!tool) {
+      return errorResult(
+        'UNKNOWN_TOOL',
+        `Unknown tool: ${toolUse.name}`,
+      )
+    }
+
+    const prepared = tool.prepare(toolUse.input)
+    const context: ToolCallContext = Object.freeze({
+      id: toolUse.id,
+      name: toolUse.name,
+      input: structuredClone(toolUse.input),
+      ...(prepared.approval
+        ? {
+            approval: Object.freeze({
+              ...prepared.approval,
+            }),
+          }
+        : {}),
+    })
+
+    if (!opts.beforeToolCall) {
+      if (prepared.approval) {
+        return errorResult(
+          'APPROVAL_UNAVAILABLE',
+          `Permission denied: no beforeToolCall hook is available for ${toolUse.name}.`,
+        )
+      }
+    } else {
+      const decision = await opts.beforeToolCall(
+        context,
+        opts.signal,
+      )
+      if (decision.action === 'block') {
+        return errorResult('TOOL_BLOCKED', decision.reason)
+      }
+    }
+
+    opts.signal.throwIfAborted()
+    let result: ToolResult
+    try {
+      result = await prepared.execute(opts.env, opts.signal)
+    } catch (error) {
+      if (opts.signal.aborted) {
+        return errorResult(
+          'TOOL_ABORTED',
+          'Tool execution was cancelled.',
+        )
+      }
+      result = errorResult('TOOL_EXECUTION_FAILED', errorMessage(error))
+    }
+
+    opts.signal.throwIfAborted()
+    return await opts.afterToolCall(
+      context,
+      result,
+      opts.signal,
+    )
+  } catch (error) {
+    if (opts.signal.aborted) {
+      return errorResult(
+        'TOOL_ABORTED',
+        'Tool result processing was cancelled.',
+      )
+    }
+    return errorResult('TOOL_PIPELINE_FAILED', errorMessage(error))
+  }
+}
+
+export async function runAgent(
+  opts: RunAgentOptions,
+): Promise<RunResult> {
+  const messages = [...opts.messages]
+  const usageDelta = emptyUsage()
+  const definitions = opts.tools.map(
+    (tool) => tool.definition,
+  )
+  const maxTurns = opts.maxTurns ?? 12
+  let context: ContextWatermark = {
+    nextEstimatedInputTokens: 0,
+  }
+
+  const finish = (outcome: RunOutcome): RunResult => {
+    const result: RunResult = {
+      messages,
+      usageDelta,
+      context,
+      ...outcome,
+    }
+    opts.onEvent?.({
+      type: 'run_end',
+      usageDelta: { ...usageDelta },
+      context: { ...context },
+      ...outcome,
+    })
+    return result
+  }
+
+  try {
+    for (let turn = 1; turn <= maxTurns; turn += 1) {
+      opts.signal.throwIfAborted()
+
+      const nextEstimatedInputTokens =
+        await opts.countInputTokens({
+          messages,
+          tools: definitions,
+          system: opts.system,
+          signal: opts.signal,
+        })
+      context = {
+        ...context,
+        nextEstimatedInputTokens,
+      }
+      opts.onEvent?.({
+        type: 'context_usage',
+        ...context,
+      })
+
+      const message = await opts.callModel({
+        messages,
+        tools: definitions,
+        system: opts.system,
+        signal: opts.signal,
+        onTextDelta: (text) => {
+          opts.onEvent?.({ type: 'text_delta', text })
+        },
+        onRetry: (retry) => {
+          opts.onEvent?.({
+            type: 'model_retry',
+            ...retry,
+          })
+        },
+      })
+
+      addModelUsage(usageDelta, message.usage)
+      context = {
+        nextEstimatedInputTokens,
+        lastObservedInputTokens:
+          observedInputTokens(message.usage),
+      }
+
+      if (message.stop_reason === 'end_turn') {
+        messages.push({
+          role: 'assistant',
+          content: message.content,
+        })
+        return finish({ reason: 'done' })
+      }
+
+      if (message.stop_reason !== 'tool_use') {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'UNEXPECTED_STOP_REASON',
+            message: `Unexpected stop reason: ${message.stop_reason}`,
+          },
+        })
+      }
+
+      const toolUses = message.content.filter(
+        (block): block is Anthropic.ToolUseBlockParam =>
+          block.type === 'tool_use',
+      )
+      if (toolUses.length === 0) {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'MISSING_TOOL_USE',
+            message: 'stop_reason is tool_use but no tool_use block was found',
+          },
+        })
+      }
+
+      const toolResults: Anthropic.ToolResultBlockParam[] = []
+      for (const toolUse of toolUses) {
+        opts.onEvent?.({
+          type: 'tool_start',
+          id: toolUse.id,
+          name: toolUse.name,
+          input: toolUse.input,
+        })
+        const result = await executeToolCall(toolUse, opts)
+        opts.onEvent?.({
+          type: 'tool_end',
+          id: toolUse.id,
+          name: toolUse.name,
+          result,
+        })
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: result.content,
+          ...(result.isError ? { is_error: true } : {}),
+        })
+      }
+
+      messages.push(
+        {
+          role: 'assistant',
+          content: message.content,
+        },
+        {
+          role: 'user',
+          content: toolResults,
+        },
+      )
+
+      if (opts.signal.aborted) {
+        return finish({ reason: 'aborted' })
+      }
+    }
+
+    return finish({ reason: 'max_turns' })
+  } catch (error) {
+    if (opts.signal.aborted) {
+      return finish({ reason: 'aborted' })
+    }
+    return finish({
+      reason: 'failed',
+      error: {
+        code: 'RUN_FAILED',
+        message: errorMessage(error),
+      },
+    })
+  }
+}
+```
+
+到这里，两个 hook 管什么、不管什么，已经很清楚了：
+
+- 下面三种情况发生在执行之前，不会进入 `afterToolCall`：未知工具、`prepare` 发现参数错误、`beforeToolCall` 主动阻止。
+- 只要真正调用过 `execute`，不管它返回了结果，还是抛错后被编码成错误结果，都会经过执行后的处理。
+- `tool_end` 和最终的 `tool_result`，看到的都是处理后的结果。
+- 如果后置 hook 自己失败了，不会重新跑工具，而是由外层派发代码把它编码成一个新的错误结果。
+
+`src/cli.ts` 增加四样东西：累计账本、`/cost` 命令、token counter、默认的结果截断策略。到第 13 章之前，账本只存在于当前进程里：
+
+```ts title="src/cli.ts"
+import { truncateToolCallResult } from './context.js'
+import {
+  countInputTokensAnthropic,
+} from './model.js'
+import {
+  emptyUsage,
+  estimateCostUsd,
+  mergeUsage,
+  type Usage,
+} from './usage.js'
+
+let usageTotals: Usage = emptyUsage()
+
+// readline loop 内，在普通 prompt 分支之前：
+if (line === '/cost') {
+  console.log(
+    `usage> ${usageTotals.inputTokens} input + ` +
+    `${usageTotals.cacheReadInputTokens} cache read + ` +
+    `${usageTotals.cacheCreationInputTokens} cache write / ` +
+    `${usageTotals.outputTokens} output`,
+  )
+  console.log(
+    `cost> $${estimateCostUsd(usageTotals).toFixed(6)} ` +
+    '(Claude Haiku 4.5 list price)',
+  )
+  continue
+}
+
+// renderEvent 新增分支：
+case 'context_usage':
+  console.log(
+    `\ncontext> next estimate ${event.nextEstimatedInputTokens}` +
+    (event.lastObservedInputTokens === undefined
+      ? ''
+      : ` / last observed ${event.lastObservedInputTokens}`),
+  )
+  return
+
+// runAgent 调用新增：
+countInputTokens: countInputTokensAnthropic,
+afterToolCall: truncateToolCallResult,
+
+// runAgent 返回后：
+usageTotals = mergeUsage(usageTotals, result.usageDelta)
+```
+
+先对输出的花费有个数量级的概念。截至 2026-08-25，Haiku 4.5 的价格是：
+
+- 普通 input：`$1 / MTok`。
+- output：`$5 / MTok`。
+
+一个简化的请求，100k input 加 2k output，大约是 `$0.10 + $0.01 = $0.11`。
+
+output 单价更高，但 `max_tokens: 8192` 只是生成的上限，不会按 8192 提前收费。账单按实际的 `output_tokens` 算。
+
+第 12 章的 `reserveTokens` 也不是 `max_tokens` 的别名。它是客户端预留的余量，同时要留给：主输出、summary、计数误差和安全余量。
+
+还有一个字段本章用不到，但要知道它存在：如果换成思考模型，thinking token 按 **output** 计费，并且混在 `output_tokens` 里。
+
+- 当前账本只存 output 的合计，拆不出模型内部推理用了多少。
+- 安装的 SDK 类型里有一个可能为空的 `output_tokens_details`，其中的 `thinking_tokens` 可以帮着拆分。但本章的 `readUsage` 没有读它。
+- 本书默认不开思考（见第 07 章），所以上面的算例成立。一旦打开，output 这边的成本要重新算，不能照搬这个算例。
+
+这只是按公开单价算出来的**数量级示例**，不是本项目真实跑出来的数。想估算自己这次的费用，把实际返回的普通输入、缓存读取、缓存写入和输出用量代入对应单价。
+
+## 自动化测试与故障注入
+
+先新建分页测试。它检查两件事：下一页真的能读到；每一页经过默认的后置 hook 之后保持原样。
+
+```ts title="src/read-page.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { formatReadPage, READ_MAX_CHARS, readPositiveInteger } from './read-page.js'
+import { truncateToolResult } from './context.js'
+
+test('pages through the middle without triggering the global truncator', () => {
+  const content = Array.from({ length: 5_000 }, (_, i) => `value_${i + 1}_${'x'.repeat(40)}`).join('\n')
+  let offset = 1
+  const restored: string[] = []
+  while (offset <= 5_000) {
+    const page = formatReadPage(content, offset)
+    assert.ok(page.length <= READ_MAX_CHARS)
+    assert.equal(truncateToolResult(page), page)
+    const rows = page.split('\n').slice(0, -1)
+    assert.ok(rows.length > 0)
+    restored.push(...rows.map((row) => row.slice(row.indexOf('\t') + 1)))
+    offset += rows.length
+    if (offset <= 5_000) assert.ok(page.includes(`offset=${offset}`))
+  }
+  assert.equal(restored.join('\n'), content)
+  assert.match(formatReadPage(content, 2_500, 1), /^2500\tvalue_2500_/)
+})
+
+test('defines empty, EOF, CRLF and long-line behavior', () => {
+  assert.match(formatReadPage(''), /0 lines/)
+  assert.match(formatReadPage('a\n', 2), /EOF/)
+  assert.match(formatReadPage('a\r\nb\r\n', 2, 1), /^2\tb\r\n/)
+  assert.match(formatReadPage('\n'), /^1\t\n/)
+  assert.match(formatReadPage('x'.repeat(10_000)), /line truncated/)
+  const unicode = formatReadPage('x'.repeat(1_999) + '😀')
+  assert.ok(!unicode.includes('\ud83d'))
+  for (const value of [0, -1, 1.5, '2', NaN, Infinity]) {
+    assert.throws(() => readPositiveInteger(value, 1, 'offset'))
+  }
+})
+```
+
+再新建 `src/context.test.ts`：
+
+```ts title="src/context.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { truncateToolResult } from './context.js'
+import {
+  addModelUsage,
+  emptyUsage,
+  observedInputTokens,
+} from './usage.js'
+
+test('keeps head and tail while marking omitted output', () => {
+  const content = [
+    'HEAD_NEEDLE',
+    ...Array.from({ length: 2_000 }, (_, i) => `line ${i}`),
+    'TAIL_NEEDLE',
+  ].join('\n')
+
+  const truncated = truncateToolResult(content, 1_000)
+
+  assert.match(truncated, /^HEAD_NEEDLE/)
+  assert.match(truncated, /TAIL_NEEDLE$/)
+  assert.match(
+    truncated,
+    /tool output truncated: omitted \d+ characters and \d+ line breaks/,
+  )
+  assert.ok(truncated.length <= 1_000)
+  assert.ok(truncated.length < content.length)
+})
+
+test('does not modify output below the limit', () => {
+  assert.equal(truncateToolResult('small', 200), 'small')
+})
+
+test('separates ledger totals from one request input truth', () => {
+  const ledger = emptyUsage()
+  const responseUsage = {
+    input_tokens: 10,
+    output_tokens: 5,
+    cache_read_input_tokens: 80,
+    cache_creation_input_tokens: 20,
+    cache_creation: {
+      ephemeral_5m_input_tokens: 20,
+      ephemeral_1h_input_tokens: 0,
+    },
+  }
+
+  addModelUsage(ledger, responseUsage)
+  addModelUsage(ledger, responseUsage)
+
+  assert.equal(observedInputTokens(responseUsage), 110)
+  assert.equal(ledger.inputTokens, 20)
+  assert.equal(ledger.cacheReadInputTokens, 160)
+  assert.equal(ledger.cacheCreationInputTokens, 40)
+})
+```
+
+在 `agent.test.ts` 里加两组断言。
+
+**第一组：检查上下文长度的记录。**
+
+- 准备：fake counter 返回 321；fake response 的三个 input 桶分别是 10 / 80 / 20。
+- 断言：最终 `nextEstimatedInputTokens` 是 321，`lastObservedInputTokens` 是 110。
+- 累计账本里的各个桶要分开记，不能出现一个叫 `contextTokens` 的混合数字。
+
+**第二组：检查 hook 在什么时候被调用。**
+
+1. 用一个返回超长文本的 fake Tool。它只能执行一次，`afterToolCall` 也只调用一次。
+2. `tool_end.result.content` 和 messages 里的 `tool_result`，都必须已经截断。
+3. 把 execute 改成抛错，hook 仍然收到 `isError`。
+4. 再分别制造三种情况：未知工具、`prepare` 参数错误、`beforeToolCall` 阻止。三种情况下，after 的调用次数都必须是 0。
+
+这个测试必须记下 execute 被调用了几次。这样能防止后置 hook 失败后，误把已经产生副作用的工具再跑一遍。
+
+真实验收分两步：
+
+```bash
+npm test
+npm run typecheck
+npm run dev
+```
+
+具体操作：
+
+1. 先输入 `/cost`，记下账本是零。
+2. 让 agent 读一个十万行的 fixture（测试用的固定文件）。检查第一页的真实行号和下一页的 offset。
+3. 让它用指定的 offset，找到文件中段的 needle（事先埋在文件里、用来检验能不能找到的一段特征文本）。普通页里不能出现通用截断的标记。
+4. 另外用一个输出超长的 fake Tool，检查开头、结尾和省略计数。
+5. 再看 `/cost`：账本应该增长；但下一次请求的上下文估算，只反映这一次请求，不能把历次的 input 加在一起。
+
+验收记录至少要存一行真实数据，格式是：ordinary input / cache read / cache creation / output / next estimate / USD。第 11 章会用同样的格式，对比开缓存前后的差别。
+
+## 已验证的边界
+
+- **用累计 usage 判断窗口余量**。测试中同一 usage 加两次，ledger 翻倍而单请求 observed input 保持 110。
+- **caching 开启后只看 `input_tokens`**。`observedInputTokens` 强制相加 ordinary / read / creation 三桶。
+- **cache write 混成一个价格桶**。同时保存 5m / 1h breakdown；成本按各自单价计算。
+
+## 收束：usage 从 callModel 流到 CLI
+
+本章的记账逻辑分散在四个文件里，但数据只沿着一条线单向流动：
+
+1. `callModel` 拿到单次请求的真实用量。
+2. agent loop 把它加进成本账本，并用它覆盖上下文长度的记录。
+3. CLI 再累加成本，并换算成美元。
+
+每一层只做一件事，也不重复做上一层已经做过的事。
+
+### 六个字段各数什么
+
+先说清楚 `ModelUsage` 里的每个字段，后面三层的加法才有意义。
+
+- 三个顶层的输入桶互不重叠，相加就是这一次的完整输入量。
+- 缓存创建下面的两个 TTL 字段是它的子项，不能再重复加一遍。
+
+| 字段 | 它数的是什么 | Haiku 4.5 单价 |
+|---|---|---|
+| `input_tokens` | 这次重新发过去、没命中缓存的输入 | `$1 / MTok` |
+| `cache_read_input_tokens` | 这次从缓存直接读出来的输入前缀 | `$0.1 / MTok` |
+| `cache_creation_input_tokens` | 这次写进缓存的输入，等于下面两项之和 | 按 TTL 分档 |
+| `cache_creation.ephemeral_5m_input_tokens` | 其中写进 5 分钟 TTL 的部分 | `$1.25 / MTok` |
+| `cache_creation.ephemeral_1h_input_tokens` | 其中写进 1 小时 TTL 的部分 | `$2 / MTok` |
+| `output_tokens` | 这次生成的 token 合计 | `$5 / MTok` |
+
+第 11 章开缓存之前，缓存相关的字段都是 0，`input_tokens` 就是全部输入。
+
+开了缓存之后，`input_tokens` 只剩没命中的那一小部分。命中率越高，只看 `input_tokens` 就低估得越多。所以 `observedInputTokens` 必须把三个输入桶加起来。
+
+`cache_creation` 拆成两个 TTL 字段，不是为了信息全，而是因为两档写入的单价不一样。合成一个数，就没法算钱了。
+
+### 三层各做一件事
+
+```text
+model.ts   readUsage(message.usage)
+             SDK 的 cache_read_input_tokens、cache_creation_input_tokens
+             和 cache_creation 都可能是 null → 一律 ?? 0
+             产出单次请求真值，不累加、不换算
+                │  ModelUsage
+                ▼
+agent.ts   addModelUsage(usageDelta, message.usage)
+             六个桶逐个 +=，跨 turn 累加 → 本次 run 的成本
+           observedInputTokens(message.usage)
+             三个输入桶相加 → context，覆盖式写入，不累加
+                │  RunResult.usageDelta（增量，不是总量）
+                ▼
+cli.ts     mergeUsage(usageTotals, result.usageDelta)
+             跨 run 累加，返回新对象 → 进程内总账
+           estimateCostUsd(usageTotals)
+             各桶乘各自单价 → /cost
+```
+
+是否为空，只在最底层判断一次。经过 `readUsage` 之后，上面两层拿到的 `ModelUsage`，六个字段都是数字，不用再处理 `undefined`。
+
+字段名也是在这一层换掉的：SDK 那边是 snake_case 的 `ModelUsage`，账本这边是 camelCase 的 `Usage`。
+
+两个类型故意长得不一样：前者是别人给的响应结构，后者是本项目自己的累加器。
+
+`RunResult.usageDelta` 叫 delta（增量）而不叫 total，是为了让人一看就知道 CLI 那行 `mergeUsage` 必须写。
+
+如果它叫 `usage`，很容易被当成总账直接赋值。这样会把之前所有 run 的账都清零。
+
+### 三条不能破的规矩
+
+**1. 桶不合并。**
+
+六个字段一路分开记，直到 `estimateCostUsd` 才乘上单价再相加。
+
+中途合并成一个 `totalInputTokens`，当下是省事了。但缓存命中率、写缓存花的钱、普通 input 花的钱，就再也拆不开了。这三个数正是第 11 章要看的。
+
+**2. 账本只加不减。**
+
+`addModelUsage` 和 `mergeUsage` 都只做加法。所以账本能回答“这段会话一共花了多少”，回答不了“下一次请求还剩多少窗口”。
+
+第 12 章压缩之后，账本还会继续涨，而实际的上下文却降下来了。
+
+**3. 上下文长度的记录只覆盖，不累加。**
+
+1. 发请求之前，用 spread 更新 `context`，保留上一轮的 observed。这样 `context_usage` 事件能同时显示这次的估算和上一轮的真实值。
+2. 拿到响应以后，整个重新赋值，把 observed 换成这一轮的。
+
+两次都没有用 `+=`。
+
+事件里并排显示的两个数，一个是下一次请求的估算，一个是上一次已完成请求的实际值。它们可能不一样，也不能加在一起。
+
+### 记账点只有一个
+
+loop 里只有主请求那一次会调用 `addModelUsage`。
+
+- 工具在本地执行，不产生 token。
+- `countInputTokens` 是一次真实的网络请求，但它只返回一个估算的数字，不返回 usage，所以不进账本。它不收费，但有自己独立的限流。
+
+到第四部分有了子 agent，才会出现第二个记账点。那时才需要处理“子 agent 的账算在谁头上”。
+
+现在只累计主模型返回了完整响应的用量。失败的那些尝试缺了用量，仍然不在 `usageDelta` 里。
+
+### 已知盲区
+
+**1. 重试中失败的那几次，不在账本里。**
+
+`callModelWithRetry` 只把最后一次成功的响应交给上层。中途失败的尝试会抛异常，没有 usage 对象可以记。
+
+这些尝试有没有产生费用，要以 provider 的账单为准。本书还没有实际核对过。
+
+**2. `estimateCostUsd` 把单价写死在文件里。**
+
+这个函数不接收模型参数，`HAIKU_45_USD_PER_MILLION` 是模块级的常量。
+
+换了模型，token 数照样是对的，但美元数会算错，而且不报任何错。
+
+当前 CLI 只用一个模型，所以先保留这个假设。一旦要支持切换模型，单价必须跟着请求一起传。
+
+本章只解决两件事：让用量“看得见”，先挡住最大的那几块输出。
+
+同一段不变的前缀，现在每一轮还在按普通 input 的价格重新发送。下一章处理这笔重复的费用，但不会说缓存能让上下文变短。
+
+## 章末修正：输出额度不等于已消费额度
+
+后来，主请求的输出上限从 1024 调到了 8192，是为了放得下更大的工具参数。
+
+这里要分清两件事：
+
+- 算钱：`max_tokens` 只是单次响应的生成上限，不会预先按 8192 收费。费用仍然按实际的 output usage 算。
+- 算窗口：上下文长度和输出预留，必须按这个更高的最坏情况来算。否则输入看起来没超出窗口，模型却可能没有足够的空间完成工具调用。

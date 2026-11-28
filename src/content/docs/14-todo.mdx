@@ -1,0 +1,1095 @@
+---
+title: '14 · 计划外化：Todo、Plan mode 与 draft'
+description: '用 draft 承载 Todo 与规划模式，让用户先审方案、再按原权限执行，并在 settle 后保存状态'
+---
+
+第 13 章的 Session 能延续对话，但它只保存 `messages` 和 `usageTotals`。多步任务一长，没做完的步骤可能埋在旧的工具输出里，模型就把它们丢了。
+
+本章给 `SessionState` 加两个字段：`todos` 和 `planMode`。这也是第一次遇到一个归属问题：工具能修改要持久保存的状态，但这一轮 run 还没提交，改动该算谁的？
+
+这里手写的 `todo_write` 是一个最小的教学协议，不是照搬当前 Claude Code 对外提供的 API。截至 2026-08-25 的情况是：
+
+- 模型会不会主动使用书面的任务工具，随模型和配置而变。
+- 需要结构化任务追踪时，当前接口以 `TaskCreate`、`TaskUpdate`、`TaskGet`、`TaskList` 为主。
+- `TodoWrite` 是为了兼容保留、或要显式启用的旧接口。
+
+我们仍然选择每次重写完整列表。因为用最少的代码，就能讲清四件事：状态归谁、schema 怎么演进、怎么持久化、怎么做 recitation（把计划重新念给模型听，下文细讲）。[官方迁移说明](https://code.claude.com/docs/en/agent-sdk/todo-tracking)
+
+## 能力边界与控制流
+
+```text
+CLI load JSONL
+  → 当前快照缺少 todos / planMode 或字段非法：失败，不静默回退
+
+prompt
+  → clone SessionDraft { todos: session.todos, planMode: session.planMode }
+  → 当轮 user 消息回显 draft.todos 与当前 planMode
+  → runAgent(..., tools + createTodoWriteTool(draft))
+  → todo_write.prepare() 校验完整列表与唯一 in_progress
+  → execute() 只改本次 draft.todos
+  → tool_result 回显完整当前列表
+  → result.messages + draft.todos + draft.planMode + merge(usageTotals, usageDelta)
+  → append snapshot + fsync
+  → 保存成功后才替换当前 SessionState
+```
+
+Todo 在本章做三件事：
+
+1. 给 CLI 一份能显示出来的结构化进度。
+2. 把计划重新写到上下文的末尾。
+3. 让进度在下一个 prompt 和重启后继续有效。
+
+它**不是**效果结论。它能不能提高一组固定任务的成功率，要到第六部分用 eval 来比较。不能拿一次开关演示就说“显著提升”。
+
+本章守住这些边界：
+
+- Todo 绑定本次 run 的 `SessionDraft`（本轮的临时副本），不直接修改已提交的 `SessionState`，也不用模块级数组。
+- 状态只能是 `pending | in_progress | completed`，并且“最多一个 `in_progress`”。这两条由运行时代码校验；工具的 description 只负责告诉模型什么时候该更新。
+- `todo_write` 每次提交完整列表。不加 Manager，不加独立的状态机，也不加增量 patch 协议。
+- 当前列表放在显式 cache breakpoint **之后**的当轮 user 消息里；每次更新时，tool result 也会把完整列表回显一遍。
+- 快照里必须有 `todos` 和 `planMode`。缺了或类型错了就拒绝，不能用默认值或回退悄悄糊过去。
+- `done`、`max_turns`、`aborted` 和 `failed` 四种结束方式，都按同一条 settle 规则提交已经完成的 Todo 更新。保存失败，就不替换当前状态。
+
+### recitation 不是“存在内存里”
+
+先看两种不够的做法：
+
+- 如果工具只改 `draft.todos`，然后返回一句 `updated`，模型在本轮接下来看不到计划内容。
+- 如果下一次 prompt 的输入也不带 todos，那持久化只是给程序看的，模型看不到。
+
+所以这里分两步：
+
+1. tool result 返回完整列表，让计划重新出现在最新的一条消息里。
+2. 保存成功后，下一次 prompt 从 Session 克隆出新的 draft，并把列表放进当轮的 user 消息。
+
+如果同一个 run 里发生了 compaction，`todo_write` 的完整结果会作为已经 settle 的工具事实，进入 `CompactionDetails`。通用摘录的上限是 800 字符，为了不被截断，本章给它单独一个 4,000 字符的上限。Todo 工具本身限制了条数和每一项的长度，保证完整列表放得下。这是为当前这种数据形状付的最小成本，不是一个通用的 memory 框架。
+
+### 先看方案，再决定要不要改
+
+你输入“重构价格计算”，可能只是想先看看打算怎么改。Todo 会列出步骤，但拦不住 agent 紧接着就去改文件。
+
+所以还需要一个由用户控制的开关：
+
+- `/plan`：开始规划。
+- `/plan off`：回到普通模式。
+
+下面是本章 CLI 的交互示意。方案文本是固定的样例，不是真实模型的验收日志；工具名、确认问题和状态提示，都和后面的代码一致。中间的文件调查省略了，只看审批这一段：
+
+```text title="plan-review"
+you> /plan
+plan> enabled; enter the task to investigate
+you> 先调查价格计算，给我重构方案。
+
+tool_use> exit_plan_mode: {"plan":"1. Extract the discount calculation.\n2. Keep the public function signature.\n3. Run the price tests."}
+
+Proposed plan:
+1. Extract the discount calculation.
+2. Keep the public function signature.
+3. Run the price tests.
+Approve this plan? [y/N] n
+tool_error> Plan not approved. Keep planning; explain what needs revision.
+```
+
+按 `n` 之后，仍然在规划模式。你可以继续输入修改意见，让模型再交一份方案。下次看到同一个确认问题时输入 `y`，结果如下（省略了前面展示方案的部分）：
+
+```text title="plan-accept"
+Approve this plan? [y/N] y
+tool_result> User approved this plan:
+1. Extract the discount calculation.
+2. Keep the public function signature.
+3. Run the price tests.
+Plan mode exited. Normal tool approval rules still apply.
+```
+
+这里的同意只针对方案。之后写文件时，仍然会出现第 08 章的工具审批。
+
+模型也可能调查完就直接回答，根本不调用 `exit_plan_mode`。这时不用催它补一个工具调用。等这一轮结束，用户自己关掉就行。从保存的规划会话恢复之后，也是一样：
+
+```text title="plan-off"
+you> /plan off
+plan> disabled; normal tool approvals still apply
+```
+
+`/plan off` 不代表用户批准了哪一份方案，也不会自动开始修改。它只是把控制权交还给用户，下一条任务按普通权限执行。
+
+这个命令在两轮之间处理。如果正在运行，先按 Ctrl+C，等回到输入提示符再切换。
+
+### 两款产品给了什么参照
+
+截至 2026-09-08，两款产品都允许用户自己离开规划模式，但它们和 runtime 的接法不一样：
+
+| 问题 | Codex 公开实现 | Claude Code 官方说明 |
+|---|---|---|
+| 谁能切换 | CLI 用户在空闲时用 Shift+Tab 切换 Plan / Default；`/plan` 进入规划 | 用户用 Shift+Tab 进出；模型还可以调用 EnterPlanMode / ExitPlanMode |
+| 怎样交方案 | 模型输出 `<proposed_plan>`，客户端展示执行选项 | ExitPlanMode 提交方案并请求审批 |
+| 同意后发生什么 | 客户端携带 Default 模式提交“实施方案”的新请求 | 按用户选项切回逐次审批或其他权限模式 |
+
+Codex 这里核对的是公开源码的提交 `d6489472f3c15e87d2d7763a5fde033545c530f8`。它的模式切换由客户端状态驱动，不能说成是用 Enter/Exit 两个工具实现的。[切换与请求状态](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/settings.rs#L672)、[执行方案的选项](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/plan_implementation.rs)、[规划模板](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/collaboration-mode-templates/templates/plan.md)
+
+Claude Code 的切换行为见[权限模式文档](https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode)，工具入口见[工具表](https://code.claude.com/docs/en/tools-reference)。这些是官方公开的行为，不是对它完整内部源码的还原。
+
+Agent SDK 还提供了 `setPermissionMode()`，由宿主程序改变之后工具请求的权限模式。但 SDK 的回调路径，不能直接当成 CLI 的全部实现。[SDK 权限接口](https://code.claude.com/docs/en/agent-sdk/permissions)
+
+本书只取其中最小的一组能力：
+
+1. 用户能开关。
+2. 模型能提交方案。
+3. 宿主程序负责确认。
+
+模式开着时，执行前的 hook 会阻止所有带 `approval` 的调用，包括 Write、Edit、Bash，以及后面章节的 MCP。Read、Grep、Todo 和只读的 Task 仍然能用。
+
+这个限制比两款产品都保守。它们允许一部分用于调查的命令，而我们暂时不做命令分类器。
+
+### 切换时不换工具表
+
+进入规划模式后，Write 仍然在发给模型的工具表里。如果模型调用它，执行前的 hook 会返回“正在规划”的错误，文件不会被改动。这样就不用为两种模式维护两套工具定义。
+
+这样做也保住了请求前缀。Claude Code 团队明确写过他们的做法：
+
+- 规划模式保留工具表。
+- 用 EnterPlanMode / ExitPlanMode 表示状态切换。
+- 把新的指令加进对话。
+
+所以模式切换本身不需要重建整段缓存。但如果同时换了模型，缓存仍然会失效。[团队的实现说明](https://claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything)、[缓存文档](https://code.claude.com/docs/en/prompt-caching#changing-permission-mode)
+
+模式关着时，普通请求不加任何模式提示。用户从开启切到关闭时，只追加一次通知，免得模型还照着历史里的“正在规划”继续等。
+
+Codex 的上下文实现也会比较模式快照，没变化就不生成新的模式片段。本书只借用“变化时才通知”这个思路，不照搬它的上下文系统。[模式差异注入](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/core/src/context/world_state/collaboration_mode.rs#L120)
+
+模式保存在 Session 里。拒绝方案或者取消这一轮，都不会偷偷替用户把它关掉；用户随时可以在下一次输入时用 `/plan off` 关闭。
+
+和 Todo 一样，工具改动的模式在这一轮结束后才保存。如果进程在这一轮中途崩溃，还没提交的变化仍然不保证能恢复。
+
+## 完整代码增量
+
+新建 `src/todos.ts`。解析器只挑出白名单里的字段，重新构造对象；Session 和工具输入都要求这些字段存在：
+
+```ts title="src/todos.ts"
+export const TODO_STATUSES = [
+  'pending',
+  'in_progress',
+  'completed',
+] as const
+
+export type TodoStatus = typeof TODO_STATUSES[number]
+
+export type Todo = {
+  content: string
+  status: TodoStatus
+}
+
+const MAX_TODOS = 12
+const MAX_TODO_CONTENT_CHARS = 200
+
+function isRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value)
+}
+
+function isTodoStatus(value: unknown): value is TodoStatus {
+  return typeof value === 'string' &&
+    TODO_STATUSES.includes(value as TodoStatus)
+}
+
+export function parseTodoList(
+  value: unknown,
+): Todo[] | undefined {
+  if (!Array.isArray(value) || value.length > MAX_TODOS) {
+    return undefined
+  }
+
+  const todos: Todo[] = []
+  for (const item of value) {
+    if (
+      !isRecord(item) ||
+      typeof item.content !== 'string' ||
+      item.content.trim() === '' ||
+      item.content.length > MAX_TODO_CONTENT_CHARS ||
+      !isTodoStatus(item.status)
+    ) return undefined
+
+    todos.push({
+      content: item.content,
+      status: item.status,
+    })
+  }
+
+  if (
+    todos.filter((todo) => todo.status === 'in_progress')
+      .length > 1
+  ) return undefined
+
+  return todos
+}
+
+export function formatTodos(todos: readonly Todo[]): string {
+  if (todos.length === 0) return '(no todos)'
+  return todos
+    .map((todo, index) =>
+      `${index + 1}. [${todo.status}] ${todo.content}`,
+    )
+    .join('\n')
+}
+```
+
+修改 `src/session.ts`。`todos` 和 `planMode` 都是这个 checkpoint 新增的持久化字段。writer 和 reader 同步使用带这两个字段的新形状，不读取第 13 章留下的旧快照。第 13 章校验消息和 `usageTotals` 的逻辑保持不变：
+
+```ts title="src/session.ts"
+import {
+  parseTodoList,
+  type Todo,
+} from './todos.js'
+
+export type SessionState = {
+  messages: Anthropic.MessageParam[]
+  usageTotals: Usage
+  todos: Todo[]
+  planMode: boolean
+}
+
+export type SessionDraft = {
+  todos: Todo[]
+  planMode: boolean
+}
+
+export function createSessionDraft(
+  state: SessionState,
+): SessionDraft {
+  return {
+    todos: state.todos.map((todo) => ({ ...todo })),
+    planMode: state.planMode,
+  }
+}
+
+export type SessionSnapshot = {
+  cwd: string
+  savedAt: number
+  state: SessionState
+}
+
+export function createSessionState(): SessionState {
+  return {
+    messages: [],
+    usageTotals: emptyUsage(),
+    todos: [],
+    planMode: false,
+  }
+}
+
+export function parseSessionState(
+  value: unknown,
+): SessionState | undefined {
+  if (!isRecord(value) || !Array.isArray(value.messages)) {
+    return undefined
+  }
+  if (!value.messages.every(isMessage)) return undefined
+  const usageTotals = parseUsage(value.usageTotals)
+  if (!usageTotals) return undefined
+
+  const messages = value.messages as Anthropic.MessageParam[]
+  if (!hasValidToolPairs(messages)) return undefined
+  const todos = parseTodoList(value.todos)
+  if (!todos) return undefined
+  if (typeof value.planMode !== 'boolean') return undefined
+  return { messages, usageTotals, todos, planMode: value.planMode }
+}
+
+function parseEnvelopeFields(value: Record<string, unknown>): {
+  cwd: string
+  savedAt: number
+} {
+  if (typeof value.cwd !== 'string' || !path.isAbsolute(value.cwd)) {
+    throw new Error('Session snapshot cwd must be absolute')
+  }
+  if (!isTokenCount(value.savedAt)) {
+    throw new Error('Session snapshot savedAt is invalid')
+  }
+  return { cwd: value.cwd, savedAt: value.savedAt }
+}
+
+export function parseSessionSnapshot(
+  value: unknown,
+): SessionSnapshot {
+  if (!isRecord(value)) {
+    throw new Error('Session snapshot must be an object')
+  }
+  if ('version' in value) {
+    throw new Error('Versioned session snapshots are unsupported')
+  }
+  const envelope = parseEnvelopeFields(value)
+  const state = parseSessionState(value.state)
+  if (!state) throw new Error('Session snapshot state is invalid')
+  return { ...envelope, state }
+}
+```
+
+第 13 章的 writer 快照类型和 `LoadedSession.snapshot`，同步改成当前的 `SessionSnapshot`。保存前的校验和加载后的解析，都调用 `parseSessionSnapshot`。完整记录里如果缺了 `todos`、`planMode`，或者写坏了，直接失败。
+
+后面加 Skills 时，也同步更新这同一个快照形状，不加迁移分支，也不加 event reducer。
+
+在 `src/tools.ts` 里加入一个按 run 创建工具的工厂（per-run 工具工厂）。它不需要 approval，原因是：它改的是当前 run 的 draft，不是已提交的 Session，也不碰磁盘或 shell。真正写盘，仍然由 CLI 在 prompt settle 之后统一完成。
+
+```ts title="src/tools.ts"
+import type { SessionDraft, SessionState } from './session.js'
+import {
+  formatTodos,
+  parseTodoList,
+} from './todos.js'
+
+export function createTodoWriteTool(
+  draft: SessionDraft,
+): Tool {
+  return {
+    definition: {
+      name: 'todo_write',
+      description: `Replace the current todo list with the complete updated list.
+Use pending for work not started, in_progress for the one item being worked on,
+and completed only after verification. Keep at most one item in_progress and
+update the list whenever the plan changes or an item finishes.`,
+      input_schema: {
+        type: 'object',
+        properties: {
+          todos: {
+            type: 'array',
+            maxItems: 12,
+            items: {
+              type: 'object',
+              properties: {
+                content: {
+                  type: 'string',
+                  maxLength: 200,
+                },
+                status: {
+                  type: 'string',
+                  enum: [
+                    'pending',
+                    'in_progress',
+                    'completed',
+                  ],
+                },
+              },
+              required: ['content', 'status'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['todos'],
+        additionalProperties: false,
+      },
+    },
+    prepare(input) {
+      const args = asObject(input)
+      const todos = parseTodoList(args.todos)
+      if (!todos) {
+        throw new Error(
+          'todos must be a valid list with at most one in_progress item',
+        )
+      }
+
+      return {
+        execute: async () => {
+          draft.todos = todos
+          return {
+            isError: false,
+            content: `Current todo list:\n${formatTodos(todos)}`,
+          }
+        },
+      }
+    },
+  }
+}
+```
+
+`input_schema` 和 `prepare` 分工不同：
+
+- `input_schema` 帮模型生成合法的 JSON。
+- `prepare` 才是守住不变量的地方。
+
+两者故意重复检查，因为 schema 不是运行时的验证器，而且 Session 文件也可能被人手动改过。
+
+`prepare` 抛出的校验错误，会沿用第 08 章的派发规则，变成一个 `isError` 的 tool result 交回模型去改。非法的 Todo 不会跑出 loop，也不会先触发权限询问。
+
+修改 `src/system.ts`。Todo 属于每次 prompt 都可能变的 Session 状态。它和 project/runtime 一样，走第 11 章的 message-side diff（在消息里追加差分），不进入稳定的 system。
+
+它单独占一个 `todoContext` 字段。这样 Git status 变了，不用重复发 Todo；Todo 更新了，也不用重复发项目指令。
+
+```ts title="src/system.ts"
+import { formatTodos, type Todo } from './todos.js'
+
+// buildSystemPrompt 保持第 11 章不变：只有基础行为与 cache breakpoint。
+// Todo、项目指令和运行时快照都不碰它。
+
+export type ContextSnapshot = {
+  projectInstructions: string
+  runtimeContext: string
+  todoContext: string
+}
+
+function renderTodoContext(todos: readonly Todo[]): string {
+  return `<todo-context>
+This block replaces every earlier todo-context block.
+${formatTodos(todos)}
+</todo-context>`
+}
+
+export async function readContextSnapshot(
+  env: ExecutionEnv,
+  runtime: RuntimeInfo = readRuntimeInfo(),
+  signal: AbortSignal = NEVER_ABORTED,
+  todos: readonly Todo[] = [],
+): Promise<ContextSnapshot> {
+  const [instructions, gitStatus] = await Promise.all([
+    readProjectInstructions(env, runtime.cwd, signal),
+    readGitStatus(env, runtime.cwd, signal),
+  ])
+
+  return {
+    projectInstructions:
+      renderProjectInstructions(instructions),
+    runtimeContext:
+      renderRuntimeContext(runtime, gitStatus),
+    todoContext: renderTodoContext(todos),
+  }
+}
+
+// contextUpdateBlocks 同样新增 todoContext 比较；只有它变化时，
+// 才追加下一条 <todo-context> replacement block。
+```
+
+修改 `src/compaction.ts`，改的是构造工具事实和最终保留窗口这两处：
+
+- 普通工具结果仍然取 800 字符。
+- `todo_write` 的上限和工具输入的限制配套。
+- 最多 24 个槽位里，固定留一个给最新一次成功的 Todo，免得它被后面的搜索事实挤掉。
+
+```ts title="src/compaction.ts"
+const TODO_RESULT_MAX_CHARS = 4_000
+
+// buildCompactionDetails() 处理已配对 tool_result 时：
+facts.push({
+  tool: toolUse.name,
+  input: excerpt(JSON.stringify(toolUse.input)),
+  result: excerpt(
+    resultText(block),
+    toolUse.name === 'todo_write'
+      ? TODO_RESULT_MAX_CHARS
+      : 800,
+  ),
+  isError: block.is_error === true,
+})
+
+// buildCompactionDetails() 去重后：
+const ordered = [...unique.values()]
+const latestTodo = ordered.findLast(
+  (fact) => fact.tool === 'todo_write' && !fact.isError,
+)
+const otherFacts = ordered.filter(
+  (fact) => fact.tool !== 'todo_write' || fact.isError,
+)
+
+return {
+  settledToolCalls: latestTodo
+    ? [...otherFacts.slice(-23), latestTodo]
+    : ordered.slice(-24),
+}
+```
+
+这里只保留最新一次成功的写入，因为它就代表当前状态。失败的调用没有改动列表；以前的 Todo 状态也不是需要跨压缩保留的事件日志。
+
+## 把模式接到现有工具管线
+
+新建 `src/plan-mode.ts`。
+
+- `checkPlanMode` 只判断当前工具会不会被规划模式挡住。CLI 在普通审批之前调用它。
+- 进入和退出规划模式的工具，都只修改本轮的 draft。
+- 退出工具如果也带普通的 `approval`，会被自己挡住。所以这里让它直接调用宿主提供的 `askPlan`。
+- 只有明确返回 true 才退出。普通工具的“总是允许”不能代替这次方案确认。
+
+```ts title="src/plan-mode.ts"
+import type { BeforeToolCallResult, ToolCallContext } from './agent.js'
+import type { SessionDraft, SessionState } from './session.js'
+import type { Tool, ToolResult } from './tools.js'
+
+export type AskPlan = (plan: string, signal: AbortSignal) => Promise<boolean>
+
+export function planModeNotice(planMode: boolean): string {
+  return planMode
+    ? 'Plan mode is active. Investigate with read-only tools. Submit a concrete plan with exit_plan_mode; source edits and shell/MCP calls are blocked until approval.'
+    : ''
+}
+
+// CLI 命令只构造候选状态，落盘与替换 current 仍由 CLI 完成。
+export function planCommandState(state: SessionState, argument: string): SessionState {
+  if (argument !== '' && argument !== 'off') {
+    throw new Error('Usage: /plan or /plan off')
+  }
+  const planMode = argument !== 'off'
+  if (state.planMode === planMode) return state
+  return {
+    ...state,
+    planMode,
+    messages: planMode ? state.messages : [
+      ...state.messages,
+      // 单块通知不是新任务；第 12 章 readRootTask 不把它认成 root。
+      { role: 'user', content: [{
+        type: 'text',
+        text: 'The user turned Plan mode off. Normal tool approval rules still apply.',
+      }] },
+    ],
+  }
+}
+
+export function planCommandStatus(planMode: boolean): string {
+  return planMode
+    ? 'plan> enabled; enter the task to investigate'
+    : 'plan> disabled; normal tool approvals still apply'
+}
+
+export function checkPlanMode(
+  draft: SessionDraft,
+  context: ToolCallContext,
+): BeforeToolCallResult | undefined {
+  if (!draft.planMode || !context.approval) return undefined
+  return { action: 'block', reason: planModeNotice(true) }
+}
+
+function inputObject(input: unknown): Record<string, unknown> {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('plan input must be an object')
+  }
+  return input as Record<string, unknown>
+}
+
+function planFailure(code: string, message: string): ToolResult {
+  return { content: message, isError: true, error: { code, message } }
+}
+
+export function createPlanTools(draft: SessionDraft, askPlan: AskPlan): Tool[] {
+  return [
+    {
+      definition: {
+        name: 'enter_plan_mode',
+        description: 'Enter planning before implementing a substantial change. This does not approve any edits.',
+        input_schema: { type: 'object', properties: {}, additionalProperties: false },
+      },
+      prepare(input) {
+        if (Object.keys(inputObject(input)).length !== 0) {
+          throw new Error('enter_plan_mode takes no arguments')
+        }
+        return {
+          execute(_env, signal) {
+            signal.throwIfAborted()
+            draft.planMode = true
+            return { content: planModeNotice(true), isError: false }
+          },
+        }
+      },
+    },
+    {
+      definition: {
+        name: 'exit_plan_mode',
+        description: 'Present a concrete plan for explicit user approval. Only acceptance exits planning; normal tool approvals remain required.',
+        input_schema: {
+          type: 'object',
+          properties: { plan: { type: 'string', minLength: 1, maxLength: 8_000 } },
+          required: ['plan'],
+          additionalProperties: false,
+        },
+      },
+      prepare(input) {
+        const args = inputObject(input)
+        const plan = args.plan
+        if (Object.keys(args).some((key) => key !== 'plan') ||
+            typeof plan !== 'string' || plan.trim() === '' || plan.length > 8_000) {
+          throw new Error('plan must contain 1..8000 characters')
+        }
+        return {
+          // 不放入普通 approval scope；确认由 host 注入且没有 always 分支。
+          async execute(_env, signal) {
+            signal.throwIfAborted()
+            if (!draft.planMode) {
+              return planFailure('PLAN_NOT_ACTIVE', 'Enter plan mode before submitting a plan.')
+            }
+            const accepted = await askPlan(plan, signal)
+            signal.throwIfAborted()
+            if (accepted !== true) {
+              return planFailure('PLAN_REJECTED', 'Plan not approved. Keep planning; explain what needs revision.')
+            }
+            draft.planMode = false
+            return {
+              content: `User approved this plan:\n${plan}\nPlan mode exited. Normal tool approval rules still apply.`,
+              isError: false,
+            }
+          },
+        }
+      },
+    },
+  ]
+}
+```
+
+在 `src/cli.ts` 里装配。`/plan` 和 `/plan off` 都在 CLI 里处理，不调用模型。处理顺序是：
+
+1. 先保存候选状态。
+2. 保存成功后，再替换 current。
+3. 保存失败，就按第 13 章的规则停止。
+
+关闭模式的通知和同一份快照一起写入。所以不会出现“内存里已经关了，磁盘上还开着”这种分两步提交的情况。
+
+```ts title="src/cli.ts"
+import { checkPlanMode, createPlanTools, planCommandState, planCommandStatus, planModeNotice, type AskPlan } from './plan-mode.js'
+import type { BeforeToolCall } from './agent.js'
+
+const askPlan: AskPlan = async (plan, signal) => {
+  signal.throwIfAborted()
+  // 非 TTY 不抢读下一行 prompt，更不能默认同意。
+  if (!process.stdin.isTTY) return false
+  // 保留换行和 tab，禁止计划文字携带终端控制字符。
+  const visible = plan.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+  const answer = (await rl.question(
+    `\nProposed plan:\n${visible}\nApprove this plan? [y/N] `,
+    { signal },
+  )).trim().toLowerCase()
+  return answer === 'y' || answer === 'yes'
+}
+
+// 普通 prompt 之前；这是独立命令，不发起模型请求。
+if (line === '/plan' || line.startsWith('/plan ')) {
+  const next = planCommandState(session, line.slice('/plan'.length).trim())
+  await appendSessionSnapshot(SESSION_FILE, nodeEnv.cwd, next)
+  session = next
+  console.log(planCommandStatus(session.planMode))
+  continue
+}
+```
+
+下面继续装配唯一的一次 `runAgent` 调用。
+
+模式提示可能被有损的 summary 改写。但权限判断只读 draft，不读 summary。所以就算模型忘了自己在规划模式，下一次危险调用仍然会收到阻止原因。
+
+批准方案只是解除这一层限制，之后每次写入仍然走原来的审批。方案不是一份可执行的白名单，当前也不检查每次编辑是否符合整份自然语言写的计划。
+
+进入或退出成功时，tool result 会告诉模型新的状态。具体有两种情况：
+
+- 同一个响应里先进入模式、再写文件：写文件的调用会立刻被挡住。
+- 先批准退出、再请求写入：写入调用仍然要过普通审批。
+
+工具定义和顺序始终不变，变化只发生在闭包里的状态上。
+
+最后修改 `src/cli.ts`。每个 prompt 都从已提交的状态克隆一份 draft，工具工厂只抓住这份 draft。run 返回后，构造完整的下一个状态，保存成功才替换当前状态：
+
+```ts title="src/cli.ts"
+import { createTodoWriteTool, tools } from './tools.js'
+import {
+  createSessionDraft,
+  type SessionState,
+} from './session.js'
+
+const loaded = await loadSessionSnapshot(
+  SESSION_FILE,
+  nodeEnv.cwd,
+)
+let session = loaded.snapshot.state
+let contextSnapshot: ContextSnapshot | undefined
+
+// 每个普通 prompt：
+const draft = createSessionDraft(session)
+const todoWriteTool = createTodoWriteTool(draft)
+const planTools = createPlanTools(draft, askPlan)
+const system = buildSystemPrompt()
+const nextSnapshot = await readContextSnapshot(
+  nodeEnv,
+  readRuntimeInfo(),
+  controller.signal,
+  draft.todos,
+)
+const updates = contextUpdateBlocks(
+  contextSnapshot,
+  nextSnapshot,
+)
+const modeNotice = planModeNotice(draft.planMode)
+const input: Anthropic.MessageParam[] = [
+  ...session.messages,
+  ...(updates.length === 0
+    ? []
+    : [{ role: 'user', content: updates }]),
+  ...(modeNotice === ''
+    ? []
+    : [{ role: 'user', content: modeNotice }]),
+  { role: 'user', content: line },
+]
+const beforeToolCallWithPlan: BeforeToolCall = async (context, signal) => {
+  signal.throwIfAborted()
+  const blocked = checkPlanMode(draft, context)
+  if (blocked) return blocked
+  return beforeToolCall(context, signal)
+}
+const result = await runAgent({
+  // 第 13 章其余参数不变
+  messages: input,
+  rootTask: line,
+  system,
+  tools: [...tools, todoWriteTool, ...planTools],
+  beforeToolCall: beforeToolCallWithPlan,
+  pinned: [{
+    role: 'user',
+    content: contextUpdateBlocks(undefined, nextSnapshot),
+  }],
+})
+
+const nextSession: SessionState = {
+  messages: result.messages,
+  usageTotals: mergeUsage(
+    session.usageTotals,
+    result.usageDelta,
+  ),
+  todos: draft.todos,
+  planMode: draft.planMode,
+}
+await appendSessionSnapshot(
+  SESSION_FILE,
+  nodeEnv.cwd,
+  nextSession,
+)
+session = nextSession
+contextSnapshot = nextSnapshot
+```
+
+`runAgent` 仍然只认识工具和消息，不认识 Todo。`done`、`max_turns`、`aborted` 和 `failed` 都会返回已经 settle 的 `messages`，所以统一走这条提交路径。已经执行完的 `todo_write` 也随 draft 一起提交；还没执行的工具不会改 draft。
+
+保存失败时，`session` 和 `contextSnapshot` 都不往前推进，CLI 按第 13 章的规则停止。这样就不会出现“内存已经变了、磁盘还没确认”的半提交。
+
+这里不能省掉 draft、直接让闭包去改 `session.todos`。那样的话，保存还没发生，已提交的状态就被改了；就算最后 `appendSessionSnapshot` 抛错，当前进程看到的 Todo 也已经是新值。
+
+draft 只需要复制 Todo 项和模式这个布尔值，就足够守住归属。不需要把 Todo 塞进 `RunResult`，也不需要引入通用的 Effect/Event 系统。
+
+## 自动化测试与真实验收
+
+```ts title="src/plan-mode.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { checkPlanMode, createPlanTools, planCommandState, planModeNotice } from './plan-mode.js'
+import { createSessionState, parseSessionSnapshot } from './session.js'
+import type { ExecutionEnv } from './env.js'
+
+const env = {} as ExecutionEnv // Plan tools 不访问 env；实际审批在注入的 host 中。
+const signal = new AbortController().signal
+const writeContext = {
+  id: 'write', name: 'write_file', input: { path: 'a' },
+  approval: { scope: { kind: 'path' as const, path: 'a' }, description: 'write a' },
+}
+
+test('blocks writes before ordinary approval and preserves definitions', async () => {
+  const draft = { todos: [], planMode: false }
+  const tools = createPlanTools(draft, async () => true)
+  const definitions = JSON.stringify(tools.map((t) => t.definition))
+  await tools[0]!.prepare({}).execute(env, signal)
+  assert.equal(checkPlanMode(draft, writeContext)?.action, 'block')
+  const approved = await tools[1]!.prepare({ plan: 'Change a; run tests.' }).execute(env, signal)
+  assert.equal(approved.isError, false)
+  assert.equal(draft.planMode, false)
+  assert.equal(checkPlanMode(draft, writeContext), undefined)
+  assert.equal(JSON.stringify(tools.map((t) => t.definition)), definitions)
+})
+
+test('rejection, absent interactive approval and cancellation keep planning', async () => {
+  const draft = { todos: [], planMode: true }
+  const rejected = createPlanTools(draft, async () => false)[1]!
+  assert.equal((await rejected.prepare({ plan: 'Change a.' }).execute(env, signal)).isError, true)
+  assert.equal(draft.planMode, true)
+  const controller = new AbortController()
+  const cancelled = createPlanTools(draft, async () => {
+    controller.abort()
+    return true
+  })[1]!
+  await assert.rejects(async () => cancelled.prepare({ plan: 'Change a.' }).execute(env, controller.signal))
+  assert.equal(draft.planMode, true)
+})
+
+test('user can leave a resumed plan without the model and off adds no recurring notice', async () => {
+  const initial = createSessionState()
+  assert.equal(planModeNotice(false), '')
+  assert.equal(planCommandState(initial, 'off'), initial)
+  assert.equal(initial.messages.length, 0)
+  const active = planCommandState(initial, '')
+  const restored = parseSessionSnapshot({
+    cwd: '/repo', savedAt: 1, state: active,
+  }).state
+  const next = planCommandState(restored, 'off')
+  assert.equal(restored.planMode, true) // 候选状态不能提前改 current。
+  assert.equal(next.planMode, false)
+  assert.equal(next.messages.length, restored.messages.length + 1)
+  assert.match(JSON.stringify(next.messages.at(-1)), /user turned Plan mode off/)
+  assert.equal(planCommandState(next, 'off'), next) // 重复关闭不堆通知。
+  assert.equal(checkPlanMode({ todos: [], planMode: next.planMode }, writeContext), undefined)
+  assert.throws(() => planCommandState(initial, 'maybe'), /Usage/)
+})
+
+```
+
+
+新建 `src/todos.test.ts`：
+
+```ts title="src/todos.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { buildCompactionDetails } from './compaction.js'
+import {
+  createSessionDraft,
+  createSessionState,
+} from './session.js'
+import { createTodoWriteTool } from './tools.js'
+
+test('todo_write updates only its run draft and echoes the full list', async () => {
+  const committed = createSessionState()
+  const draft = createSessionDraft(committed)
+  const otherDraft = createSessionDraft(committed)
+  const tool = createTodoWriteTool(draft)
+  const todos = [
+    { content: 'inspect callers', status: 'completed' as const },
+    { content: 'rename symbol', status: 'in_progress' as const },
+    { content: 'run tests', status: 'pending' as const },
+  ]
+
+  const result = await tool.prepare({ todos }).execute(
+    {} as never,
+    new AbortController().signal,
+  )
+
+  assert.deepEqual(draft.todos, todos)
+  assert.deepEqual(otherDraft.todos, [])
+  assert.deepEqual(committed.todos, [])
+  assert.equal(result.isError, false)
+  assert.match(result.content, /inspect callers/)
+  assert.match(result.content, /rename symbol/)
+  assert.match(result.content, /run tests/)
+})
+
+test('rejects more than one in_progress item at runtime', () => {
+  const tool = createTodoWriteTool(
+    createSessionDraft(createSessionState()),
+  )
+  assert.throws(() => tool.prepare({ todos: [
+    { content: 'one', status: 'in_progress' },
+    { content: 'two', status: 'in_progress' },
+  ] }), /at most one in_progress/)
+})
+
+test('keeps the complete todo result as a compaction fact', () => {
+  const todos = Array.from({ length: 12 }, (_, index) => ({
+    content:
+      `step-${index}-${'x'.repeat(140)}` +
+      (index === 11 ? '-LAST_TODO_NEEDLE' : ''),
+    status: index === 0 ? 'in_progress' as const : 'pending' as const,
+  }))
+  const rendered = 'Current todo list:\n' + todos
+    .map((todo, index) =>
+      `${index + 1}. [${todo.status}] ${todo.content}`,
+    )
+    .join('\n')
+  assert.ok(rendered.length > 800)
+  assert.ok(rendered.length < 4_000)
+
+  const messages = [
+    {
+      role: 'assistant' as const,
+      content: [{
+        type: 'tool_use' as const,
+        id: 'todo-1',
+        name: 'todo_write',
+        input: { todos },
+      }],
+    },
+    {
+      role: 'user' as const,
+      content: [{
+        type: 'tool_result' as const,
+        tool_use_id: 'todo-1',
+        content: rendered,
+      }],
+    },
+    ...Array.from({ length: 24 }, (_, index) => [
+      {
+        role: 'assistant' as const,
+        content: [{
+          type: 'tool_use' as const,
+          id: `noise-${index}`,
+          name: 'grep',
+          input: { pattern: `noise-${index}` },
+        }],
+      },
+      {
+        role: 'user' as const,
+        content: [{
+          type: 'tool_result' as const,
+          tool_use_id: `noise-${index}`,
+          content: `noise-result-${index}`,
+        }],
+      },
+    ]).flat(),
+  ]
+
+  const details = buildCompactionDetails(messages)
+  assert.equal(details.settledToolCalls.length, 24)
+  assert.match(JSON.stringify(details), /LAST_TODO_NEEDLE/)
+})
+```
+
+在 `src/session.test.ts` 里加上 schema 演进的断言：
+
+```ts title="src/session.test.ts"
+test('rejects a snapshot missing todos', () => {
+  const state = createSessionState()
+  const { todos: _omitted, ...withoutTodos } = state
+  assert.throws(() => parseSessionSnapshot({
+    cwd: '/tmp/project',
+    savedAt: 1,
+    state: withoutTodos,
+  }), /Session snapshot state is invalid/)
+})
+
+test('rejects malformed todos but ignores unknown fields', () => {
+  const base = createSessionState()
+  assert.throws(() => parseSessionSnapshot({
+    cwd: '/tmp/project',
+    savedAt: 1,
+    state: { ...base, todos: 'not-an-array' },
+  }), /Session snapshot state is invalid/)
+
+  const restored = parseSessionState({
+    ...base,
+    futureField: { anything: true },
+  })
+  assert.ok(restored)
+  assert.deepEqual(Object.keys(restored).sort(), [
+    'messages',
+    'planMode',
+    'todos',
+    'usageTotals',
+  ])
+})
+```
+
+再给 `src/system.test.ts` 加一条断言：`CURRENT_PLAN_NEEDLE` 只出现在 `<todo-context>` 差分块里；带 cache breakpoint 的 system block，以及 project/runtime 块里都不出现。这样 Todo 更新不会混进缓存前缀，也不会连带重发别的上下文。
+
+```ts title="src/system.test.ts"
+test('puts current todos after the cache breakpoint', async () => {
+  const signal = new AbortController().signal
+  const todos = [
+    { content: 'CURRENT_PLAN_NEEDLE', status: 'in_progress' as const },
+  ]
+
+  const prompt = buildSystemPrompt()
+  const previous = await readContextSnapshot(
+    makeEnv(), RUNTIME, signal, [],
+  )
+  const next = await readContextSnapshot(
+    makeEnv(), RUNTIME, signal, todos,
+  )
+  const blocks = contextUpdateBlocks(previous, next)
+
+  assert.ok(!prompt[0]!.text.includes('CURRENT_PLAN_NEEDLE'))
+  assert.equal(blocks.length, 1)
+  assert.match(blocks[0]!.text, /CURRENT_PLAN_NEEDLE/)
+  assert.match(blocks[0]!.text, /^<todo-context>/)
+})
+```
+
+运行：
+
+```bash
+npm test
+npm run typecheck
+npm run dev
+```
+
+真实验收用一个三步任务：改名、更新引用、跑测试。步骤如下：
+
+1. 让 agent 每完成一步，就提交一次完整的 Todo。
+2. 退出并重启，问它“当前计划是什么”。
+3. 把触发线调低，触发一次 compaction。
+
+通过条件有三条：状态序列合法；重启后列表一致；压缩后仍然能说出当前项。开 Todo 和关 Todo 的成功率比较，只保存原始 transcript（完整对话记录），不在本章下效果结论。
+
+再补两个 Session 断言：
+
+1. 保存 `planMode: true` 后，经 `parseSessionSnapshot` 恢复，仍然是 true。
+2. 完整记录缺字段，或者这个字段给的是字符串，都必须失败。
+
+再用 fake model（按脚本返回的假模型）验证交互：
+
+1. 连续发出 `[enter_plan_mode, write_file]`，断言写入次数为 0。
+2. 批准退出后再发 write，普通的审批回调必须真的被调用。
+3. 拒绝方案后结束 run，再从保存的状态开始下一个 run，写入仍然被挡住。
+
+这些是本章交互边界的确定性验收。真实模型会不会遵守，另外跑一个 demo：`/plan` → 调查 → 拒绝 → 修改方案 → 批准。
+
+## 已验证的边界
+
+- **D5 的 Todo 使用模块级全局，只因 explorer 没拿到工具才没有串状态**。工具工厂闭包绑定 run-local draft；并列 draft 测试守住隔离。
+- **旧 JSONL 没有 `todos` 导致升级后无法恢复**。不迁移旧快照；缺字段的完整记录明确失败，用户须从新会话开始。
+- **`todos` 类型错误被 `as SessionState` 带进 runtime**。字段非法时当前完整快照直接失败；未知字段仍忽略。
+
+现在主 agent 有了明确的计划。[下一章](/15-subagents)把长时间的代码调查交给一个上下文全新的只读 explorer。
+
+## 章末修正：不同动态状态要分开做 diff
+
+Todo 不再拼进每轮都重发的 runtime 文本。现在分开处理：
+
+- 项目指令和运行时信息，仍然由 `ContextSnapshot` 比较。
+- Todo 由 `settleSession` 比较本轮 draft 和已提交状态，只在有变化时追加一条 `todoContextMessage`。
+- 压缩时，`readPinned` 从当前 draft 重建 Todo 消息和模式消息。
+
+这样既不改写稳定的 system，也不会每个 prompt 都重发同样的列表。
+
+## 从切换模式到保存进度：当前代码的顺序图
+
+先分清三种状态：
+
+1. `session.planMode` 和 `session.todos` 会写进 JSONL，重启后恢复。
+2. 普通工具审批的“本会话总是允许”，只存在 CLI 进程里的 `allowedForSession` 集合中，重启后要重新确认。
+3. Todo 的 `content` 由模型在普通的 `todo_write` 工具调用里，通过 `input.todos` 给出。程序校验整张列表后才接受，不替模型判断一项工作是不是真的做完了。
+
+Plan mode 也没有专用的模型 API block：
+
+- CLI 用 `SessionState.planMode` 保存实际的开关。
+- 用普通的 user 消息告诉模型当前的模式。
+- 模型通过普通的 `tool_use` block 调用 `enter_plan_mode` 或 `exit_plan_mode`。
+
+真正挡住写入的，是工具执行前读取 draft 的 `beforeToolCall`，而不是那条提示文本。
+
+```text
+用户                    CLI / 当前 Session             runAgent / 工具              JSONL
+ │ /plan ────────────────▶│                              │                        │
+ │                       │ 构造 planMode=true 的 next     │                        │
+ │                       │ ── append + sync ───────────────────────────────────▶│
+ │                       │ ◀────────────────────────────────────── 保存成功 ──│
+ │                       │ next 替换当前 session        │                        │
+ │ ◀───────── plan> on ──│                              │                        │
+ │                       │                              │                        │
+ │ 输入任务 ─────────────▶│                              │                        │
+ │                       │ 从 session 复制本轮 draft    │                        │
+ │                       │ ── messages、tools、hook ───▶│                        │
+ │                       │                              │ 模型返回 tool_use       │
+ │                       │                              │ prepare：先校验参数    │
+ │                       │ ◀── beforeToolCall(context) ─│                        │
+ │                       │ 先检查 draft.planMode        │                        │
+ │                       │ 规划中且工具需审批：block    │                        │
+ │                       │ 否则：无审批直接放行；有审批则询问用户                │
+ │                       │ ── continue / block ────────▶│                        │
+ │                       │                              │ 放行才 execute；        │
+ │                       │                              │ todo_write 只改 draft  │
+ │                       │                              │ 工具结果回给模型       │
+ │                       │ ◀──── messages + usageDelta ─│                        │
+ │                       │ 用结果和 draft 合成 next     │                        │
+ │                       │ ── append + sync ───────────────────────────────────▶│
+ │                       │ ◀────────────────────────────────────── 保存成功 ──│
+ │                       │ next 替换当前 session        │                        │
+```
+
+模型调用 `exit_plan_mode` 时，工具还会在 `execute` 里展示方案，并请求宿主程序确认。拒绝的话，就保持 `draft.planMode = true`。确认退出只是去掉规划限制，之后的写入仍然走上图里的普通工具审批。
+
+用户输入 `/plan off` 时，和 `/plan` 一样，在两次 run 之间直接构造并保存新的 Session，不用等模型调用退出工具。任何一份快照保存失败，CLI 都不替换当前的 Session，也不再接受下一轮输入。
