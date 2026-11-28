@@ -1,0 +1,1040 @@
+---
+title: '05 · 从 fetch 到官方 Message SDK'
+description: '换掉手写 HTTP 层，同时把 agent loop 里写死的三处实现拆成入参'
+---
+
+import ChapterMilestone from '../../components/ChapterMilestone'
+
+上一章结束时，我们的 agent 已经能真正改代码了。在一个陌生目录里，它会：
+
+1. 自己摸清项目的约定；
+2. 补上缺失的文件；
+3. 精确修改实现；
+4. 看测试的退出码，确认自己做完了。
+
+这一章要换掉手写的 HTTP 层。
+
+先说清楚为什么换。现在的 `src/types.ts` 只有几十行，远没到“维护不下去”的地步。真正的原因在下一步：
+
+- 模型的返回不再只有“回答完了”和“想调用工具”两种情况。
+- 调用要改成流式。
+- 还得跟上 SDK 的版本变化。
+
+如果继续扩充手写类型，我们学的就不再是 agent，而是追着 provider（模型服务商）维护一份不完整的 SDK。
+
+## 引入 Anthropic Message SDK
+
+在 `code/` 目录安装 SDK：
+
+```bash
+npm install @anthropic-ai/sdk
+```
+
+创建 `src/model.ts`：
+
+```ts title="src/model.ts"
+import Anthropic from '@anthropic-ai/sdk'
+
+const MODEL = 'claude-haiku-4-5'
+const client = new Anthropic()
+
+export type ModelResponse = {
+  content: Anthropic.ContentBlockParam[]
+  stop_reason: Anthropic.StopReason | null
+  usage: {
+    input_tokens: number
+    output_tokens: number
+  }
+}
+
+export type CallModel = (
+  messages: Anthropic.MessageParam[],
+  tools: Anthropic.Tool[],
+) => Promise<ModelResponse>
+
+export const callModelAnthropic: CallModel = async (
+  messages,
+  tools,
+) =>
+  await client.messages.create({
+    model: MODEL,
+    max_tokens: 8192,
+    messages,
+    tools,
+    tool_choice: {
+      type: 'auto',
+      disable_parallel_tool_use: false,
+    },
+  })
+```
+
+和上一章的 `callModel()` 对照，这些东西都消失了：`API_URL`、`x-api-key`、`anthropic-version`、`JSON.stringify()`、`res.ok` 检查，还有那句 `as Message` 断言。
+
+`new Anthropic()` 默认读取 `ANTHROPIC_API_KEY`。`client.messages.create()` 接收的仍是我们熟悉的参数：`model`、`max_tokens`、`messages`、`tools` 和 `tool_choice`。上一章那个 `disable_parallel_tool_use: false` 也还在，所以模型仍然可以在一次响应里提出多个调用。
+
+函数体只剩一次 `create()`。没有格式转换，`return` 之前也没有任何加工。
+
+`ModelResponse` 不是另一种格式，只是一个**更窄的视角**：
+
+- 它只列出 loop 真正用到的三个字段：content、stop reason、usage。
+- 字段名和类型都直接沿用 SDK，所以 SDK 返回的 `Message` 原样就满足它。
+
+这样写，后面的代码不用知道响应里还有 `id`、`model`、`container`，我们也不用为此写任何搬运代码。
+
+那为什么不让 `CallModel` 直接返回整份 `Anthropic.Message`？唯一的理由在本章末尾：那里有一份录制的响应，要能手写出来。
+
+`Anthropic.Message` 还要求 `id`、`model`、`stop_sequence`，以及一个有九个字段的完整 `usage`。为了一个假响应凑齐它们，只有两条路：
+
+- 写一堆无关的值；
+- 用 `as` 断言把类型糊过去。
+
+而我们刚刚才删掉一句 `as`。
+
+SDK 还提供了自动跑工具循环的 helper（辅助函数），本书不会用它。我们换的只是 HTTP 客户端，不是把刚写好的 agent loop 交还给 SDK。
+
+如果只是换 SDK，到这里就做完了：在 `src/agent.ts` 里把 `callModel()` 换成 `callModelAnthropic()`，再跑一遍上一章的 `practice/cart`，这一章就可以结束。
+
+我们没有停在这里，因为还有第二件事要做。
+
+## 三处写死的实现
+
+打开现在的 `src/agent.ts` 和 `src/tools.ts`，看看它们各自直接依赖了谁：
+
+```text
+src/agent.ts   顶部常量        API_URL / API_KEY / MODEL
+src/agent.ts   import          tools（那个全局数组）
+src/tools.ts   import          node:fs、node:child_process
+```
+
+一共三处，分在两个文件里。它们有一个共同点：**程序没有任何一条路径，能绕开这三样东西跑起来。**
+
+这件事现在就有代价，不用等以后。试着回答一个问题：
+
+> 你怎么确认刚才那次 SDK 替换，没有把 loop 改坏？
+
+跑一遍 `practice/cart` 是一个办法，但它有很多毛病：
+
+- 每次都要联网、花钱、等几十秒。
+- 跑完还得 `git checkout` 把练习项目复位。
+- 模型有随机性。这次通过，不代表下次通过；这次失败，你也分不清是自己改坏了，还是模型这回没做对。
+
+你真正想要的检查是：**跑得快、结果固定、变红就说明是你改坏的。** 这种检查现在写不出来。写不出来的原因，正好就是上面那三行。
+
+这不是说“能测试”本身有多重要。它更像一把尺子：一段代码越难在受控条件下跑起来，就说明它和具体实现绑得越死。
+
+所以第二件事是：把这三处从写死改成从外面传进来。
+
+注意范围：**只拆这三处，因为它们已经需要第二种实现。** 不预留空回调，也不加“策略入口”这类扩展点。
+
+## 本地工具不再直接调用 Node API
+
+先拆第三处，因为它决定了工具函数的签名。
+
+动手之前，得先说清楚它为什么值得拆。前两处的理由很明显：不换掉模型调用，检查就得联网花钱。这一处的理由没那么明显。
+
+**第一层理由：检查本身会改你的机器。** 你写这个检查，是为了确认自己没把 loop 改坏。可如果工具还直接调用 `node:fs` 和 `node:child_process`，这个检查就会往你的仓库里写文件，还会在你机器上跑 shell 命令。录下来的几步里就有 `write_file` 和 `node --test`。于是每跑一次检查，工作区就被改一次，跑完还得 `git checkout` 复位。这和上面刚嫌弃过的毛病是同一个，只是换了个地方。
+
+另外还有两层理由，好处也是今天就能拿到：
+
+**第二层理由：最该测的是失败分支，而真实文件系统很难按需造出失败。**
+
+- ENOENT（文件不存在）好造，让文件不存在就行。
+- 但 EISDIR（路径是目录）、命令超时、输出撑爆缓冲区、机器上根本没装 `grep`，这些都没法在检查里可靠地造出来。
+
+偏偏 `is_error` 那条 catch 分支是上一章压轴 demo 的关键：agent 撞上工具异常还能自己绕过去，靠的就是它。换成假环境后，每一种失败都只是一行返回值。
+
+**第三层理由：拆完之后，“这个 agent 能对你的机器做什么”可以一条条列出来。** 现在这个问题没有答案：任何一个工具都能随手 import 任意 Node API，类型系统里也没有哪一处能回答它。拆完之后，答案是：四个动作、一个类型、一个文件。
+
+最省事的替代方案是：不拆，在检查里开一个临时目录，用真实文件系统跑。它有两个问题：
+
+1. 造不出上面那些失败。
+2. `grep -RInE --exclude-dir` 在 macOS、WSL 和 Linux 上行为不一致。一个要调用 shell 的检查，换台机器就可能变红；变红了，你还分不清是自己改坏了，还是这台机器不一样。
+
+创建 `src/env.ts`：
+
+```ts title="src/env.ts"
+import {
+  exec,
+  execFile,
+} from 'node:child_process'
+import {
+  readFile,
+  writeFile,
+} from 'node:fs/promises'
+import { promisify } from 'node:util'
+
+const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
+
+export type CommandResult = {
+  code: number | string
+  stdout: string
+  stderr: string
+}
+
+export type ExecutionEnv = {
+  readFile(path: string): Promise<string>
+  writeFile(path: string, content: string): Promise<void>
+  exec(command: string): Promise<CommandResult>
+  execFile(
+    file: string,
+    args: string[],
+  ): Promise<CommandResult>
+}
+
+type ProcessError = Error & {
+  code?: number | string
+  stdout?: string
+  stderr?: string
+}
+
+async function settleCommand(
+  run: () => Promise<{
+    stdout: string
+    stderr: string
+  }>,
+): Promise<CommandResult> {
+  try {
+    const { stdout, stderr } = await run()
+    return { code: 0, stdout, stderr }
+  } catch (error) {
+    const failure = error as ProcessError
+
+    return {
+      code: failure.code ?? 'unknown',
+      stdout: failure.stdout ?? '',
+      stderr: failure.stderr ?? failure.message,
+    }
+  }
+}
+
+export const nodeEnv: ExecutionEnv = {
+  readFile: async (path) =>
+    await readFile(path, 'utf8'),
+
+  writeFile: async (path, content) => {
+    await writeFile(path, content, 'utf8')
+  },
+
+  exec: async (command) =>
+    await settleCommand(() =>
+      execAsync(command, {
+        encoding: 'utf8',
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      }),
+    ),
+
+  execFile: async (file, args) =>
+    await settleCommand(() =>
+      execFileAsync(file, args, {
+        encoding: 'utf8',
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      }),
+    ),
+}
+```
+
+`ExecutionEnv` 没有照搬 Node 全部的文件系统和子进程 API。它只列出五个工具正在用的四个动作。
+
+`exec` 和 `execFile` 看起来重复，其实不是：
+
+- `bash` 工具**需要** shell。管道和重定向就是它的用处。
+- `grep` 的 pattern 由模型生成，**不能**经过 shell。否则引号和特殊字符的问题就落到你头上。
+
+这条分界不是 Node 的实现细节，而是我们自己的决定，所以它写在这个类型里。
+
+`settleCommand()` 是把上一章 `grepTool()` 和 `bashTool()` 里的两段 try/catch 合并而来的。合并到哪里很关键：它必须放在边界的**下面**，也就是 `env` 这一侧。
+
+假设把它留在工具里，`exec` 的约定就会变成：
+
+- 通常 resolve；
+- 非零退出时 reject；
+- reject 出来的 error 对象上挂着 `code`、`stdout`、`stderr`。
+
+这样一来，等会儿写假环境时，为了和真实环境一致，你就得**冒充 Node 的错误对象**。如果一道边界要求对面去模仿错误的形状，它其实什么也没挡住。
+
+把 try/catch 收到边界下面之后，约定变得很简单：**永远 resolve**，失败只是一个普通的值。假实现只需要返回 `{ code, stdout, stderr }`，不容易写错。
+
+上一章那个只存在于类型层面的 `ProcessError`，也跟着搬到这里。它描述的是 Node 子进程错误的形状，本来就属于这一层。
+
+注意它带着本章唯一一处 `as`。刚从 `model.ts` 删掉一句 `as Message`，这里又加一句，并不矛盾：要描述别人没写类型的东西，只能靠断言；而这句断言被关在边界内部，不会往上传。
+
+于是这个接口里同时有两种错误约定。这一点要当场说清楚，否则后面会一直别扭：
+
+- **`bash` 跑出非零退出码，不会抛异常。** 它是一个正常的返回值。测试挂了、`grep` 没找到，这些是模型需要知道的信息，不是故障。
+- 真正会抛异常的只有三种情况：
+  1. `read_file` 撞到 ENOENT 或 EISDIR；
+  2. `edit_file` 的 `old_string` 匹配不到，或者命中多处；
+  3. `stringField()` 拿到的不是字符串。
+
+上一章那段 `is_error` 处理，服务的正是这三种情况。
+
+（一个已知的粗糙之处：命令跑满 30 秒被杀掉时，Node 给的 `code` 是 `null`，`signal` 是 `SIGTERM`。于是 `failure.code ?? 'unknown'` 得到 `'unknown'`。模型只看到“未知错误”，不知道自己撞上了超时，很可能原样再跑一遍。要完整，得把 `killed` 和 `signal` 也翻译出来。这件事留到第二部分讲 Abort 和信号传递时一起解决。）
+
+上一章已经把工具定义和执行函数放进了同一个 `Tool`。现在把手写的 `ToolDefinition` 换成 SDK 类型，并让执行函数接收刚创建的环境：
+
+```ts title="src/tools.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { ExecutionEnv } from './env.js'
+
+export type Tool = {
+  definition: Anthropic.Tool
+  execute(
+    input: unknown,
+    env: ExecutionEnv,
+  ): string | Promise<string>
+}
+```
+
+`definition` 和 `execute()` 的对应关系没变，新增的只有 `env` 参数。`getCurrentTime()` 用不到环境，可以像普通 TypeScript 函数一样忽略多出来的第二个参数。
+
+原来的工具实现，只需要把具体调用换成 `env`。例如：
+
+```ts title="src/tools.ts"
+export async function readFileTool(
+  input: unknown,
+  env: ExecutionEnv,
+): Promise<string> {
+  const args = asObject(input)
+  const path = stringField(args, 'path')
+
+  return await env.readFile(path)
+}
+
+export async function writeFileTool(
+  input: unknown,
+  env: ExecutionEnv,
+): Promise<string> {
+  const args = asObject(input)
+  const path = stringField(args, 'path')
+  const content = stringField(args, 'content')
+
+  await env.writeFile(path, content)
+
+  return `wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${path}`
+}
+```
+
+`edit_file` 的四个检查一行不动，只换掉两次文件操作：
+
+```ts title="src/tools.ts"
+const content = await env.readFile(path)
+// 空串、无变化、找不到、命中多处的检查保持原样
+await env.writeFile(path, next)
+```
+
+`bash` 和 `grep` 变化最大。它们的 try/catch 已经被 `settleCommand()` 收走，现在只需要读结果：
+
+```ts title="src/tools.ts"
+export async function bashTool(
+  input: unknown,
+  env: ExecutionEnv,
+): Promise<string> {
+  const args = asObject(input)
+  const command = stringField(args, 'command')
+  const result = await env.exec(command)
+
+  return formatCommandResult(
+    result.code,
+    result.stdout,
+    result.stderr,
+  )
+}
+
+export async function grepTool(
+  input: unknown,
+  env: ExecutionEnv,
+): Promise<string> {
+  const args = asObject(input)
+  const pattern = stringField(args, 'pattern')
+  const path = stringField(args, 'path')
+
+  const result = await env.execFile('grep', [
+    '-RInE',
+    '--exclude-dir=.git',
+    '--exclude-dir=node_modules',
+    '--',
+    pattern,
+    path,
+  ])
+
+  if (result.code === 0) {
+    return result.stdout || result.stderr || 'No matches found.'
+  }
+
+  if (result.code === 1) {
+    return `No matches found for ${JSON.stringify(pattern)} in ${path}.`
+  }
+
+  return formatCommandResult(
+    result.code,
+    result.stdout,
+    result.stderr,
+  )
+}
+```
+
+`grep` 仍然把退出码 1 当作“没找到”，而不是执行失败。这个判断还在原地，只是现在读的是 `result.code`，不再是 catch 到的 error。
+
+要说清楚：我们没有因此得到 sandbox（沙箱）。`nodeEnv` 仍然用当前用户的权限读写文件、运行任意命令。这道边界只让副作用可以被替换，不会自动让副作用更安全。
+
+但它确实换来了一样东西：**没有沙箱，但有了一份清单。** 从今天起，“这个 agent 能对我的机器做什么”有了准确答案：四个动作，一处实现。后面有两件事都要以这份清单为前提：
+
+- 在副作用发生之前插入确认；
+- 给某个子任务一个不完整的环境，让它从结构上就写不了文件。
+
+## `runAgent()` 只保留循环
+
+现在重写 `src/agent.ts`。它不再有 API 常量，也不再 import `tools`：
+
+```ts title="src/agent.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { ExecutionEnv } from './env.js'
+import type {
+  CallModel,
+  ModelResponse,
+} from './model.js'
+import type { Tool } from './tools.js'
+
+type RunAgentOptions = {
+  messages: Anthropic.MessageParam[]
+  callModel: CallModel
+  tools: Tool[]
+  env: ExecutionEnv
+}
+
+function printMessage(
+  message: ModelResponse,
+): void {
+  const text = message.content
+    .filter(
+      (block): block is Anthropic.TextBlockParam =>
+        block.type === 'text',
+    )
+    .map((block) => block.text)
+    .join('')
+
+  if (text) {
+    console.log(`claude> ${text}`)
+  }
+
+  console.log(
+    `  · ${message.usage.input_tokens} in / ${message.usage.output_tokens} out · ${message.stop_reason}`,
+  )
+}
+
+export async function runAgent(
+  opts: RunAgentOptions,
+): Promise<Anthropic.MessageParam[]> {
+  const messages = [...opts.messages]
+  const definitions = opts.tools.map(
+    (tool) => tool.definition,
+  )
+
+  while (true) {
+    const message = await opts.callModel(
+      messages,
+      definitions,
+    )
+    printMessage(message)
+
+    messages.push({
+      role: 'assistant',
+      content: message.content,
+    })
+
+    if (message.stop_reason === 'end_turn') {
+      return messages
+    }
+
+    if (message.stop_reason !== 'tool_use') {
+      throw new Error(
+        `unexpected stop reason: ${message.stop_reason}`,
+      )
+    }
+
+    const toolUses = message.content.filter(
+      (block): block is Anthropic.ToolUseBlockParam =>
+        block.type === 'tool_use',
+    )
+
+    if (toolUses.length === 0) {
+      throw new Error(
+        'stop_reason is tool_use but no tool_use block was found',
+      )
+    }
+
+    const toolResults: Anthropic.ToolResultBlockParam[] = []
+
+    for (const toolUse of toolUses) {
+      console.log(
+        `tool_use> ${toolUse.name}: ${JSON.stringify(toolUse.input)}`,
+      )
+
+      const tool = opts.tools.find(
+        (candidate) =>
+          candidate.definition.name === toolUse.name,
+      )
+
+      if (!tool) {
+        throw new Error(`unknown tool: ${toolUse.name}`)
+      }
+
+      try {
+        const output = await tool.execute(
+          toolUse.input,
+          opts.env,
+        )
+
+        console.log(`tool_result> ${output}`)
+
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: output,
+        })
+      } catch (error) {
+        const errMessage =
+          error instanceof Error
+            ? error.message
+            : String(error)
+
+        console.log(`tool_error> ${errMessage}`)
+
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: errMessage,
+          is_error: true,
+        })
+      }
+    }
+
+    messages.push({
+      role: 'user',
+      content: toolResults,
+    })
+  }
+}
+```
+
+把它和上一章的 `runAgent()` 并排看，循环体逐行对应。下面这几条行为和上一章完全一样，这就是本章“不改的东西”清单：
+
+- `stop_reason` 仍然决定继续还是结束；
+- 遇到未知的 stop reason 仍然抛错；
+- `filter()` 仍然收集这一轮的全部 `tool_use`；
+- 工具抛出的异常仍然被 catch 成 `is_error: true`。
+
+真正变了的只有三个入口，正好对应刚才那三处写死的实现：
+
+- 模型调用从 `opts.callModel` 传进来，文件顶部的 API 常量没了。
+- 工具定义和执行函数从 `opts.tools` 传进来，不再 import 全局的 `tools`。
+- 文件和进程操作从 `opts.env` 传进来，经由 `tool.execute()` 的第二个参数交给工具。
+
+还有一个小但重要的变化：
+
+```ts
+const messages = [...opts.messages]
+```
+
+上一章的 `runAgent(messages)` 会直接修改调用方传进来的数组，靠这个副作用把新消息带回 CLI。现在的做法是：
+
+1. 一次 run 开始时，先从入参复制一份数组；
+2. 在新数组上追加消息；
+3. 把新数组放进返回值交回去。
+
+这不只是风格问题。直接修改原数组，意味着两次 run 如果共用同一个数组，就会互相污染。现在只有一个单线程 CLI，看不出问题；但改完之后，这个隐患从结构上消失了。这比“记得别踩它”可靠。
+
+返回值就是这个数组本身，没有包一层 result 对象。
+
+你可能想在返回值里加上 stop reason，但现在加了也没有信息量。这个循环只有 `end_turn` 一条正常出口，其余分支全都抛错，所以那个字段永远是 `'end_turn'`。调用方拿它做判断，等于判断一个常量。
+
+等以后真的出现第二种正常结束方式，比如轮数达到上限，或者用户拒绝了一次工具调用，结束原因才开始有信息量。到那时再把返回值扩成对象。
+
+同理，返回值里也没有 usage 汇总。每轮的 token 数 `printMessage()` 已经打印了；一次 run 的总数现在没有谁要用，先不加。
+
+`runAgent()` 仍然会打印日志，也仍然没有轮数上限：只要模型一直请求工具，循环就一直跑。这两点不妨碍当前的重构，暂时保留。
+
+## CLI 负责把零件接起来
+
+现在，`src/cli.ts` 是唯一知道“正常运行时用哪些实现”的地方：
+
+```ts title="src/cli.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import readline from 'node:readline/promises'
+import { runAgent } from './agent.js'
+import { nodeEnv } from './env.js'
+import { callModelAnthropic } from './model.js'
+import { tools } from './tools.js'
+
+if (!process.env.ANTHROPIC_API_KEY) {
+  console.error('Please set ANTHROPIC_API_KEY')
+  process.exit(1)
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout,
+})
+
+let messages: Anthropic.MessageParam[] = []
+
+console.log(
+  'model: claude-haiku-4-5 (input /exit to exit)',
+)
+
+while (true) {
+  const line = (await rl.question('you> ')).trim()
+
+  if (line === '/exit') break
+  if (line === '') continue
+
+  messages.push({
+    role: 'user',
+    content: line,
+  })
+
+  messages = await runAgent({
+    messages,
+    callModel: callModelAnthropic,
+    tools,
+    env: nodeEnv,
+  })
+}
+
+rl.close()
+```
+
+刚才从 `agent.ts` 拆掉的三样东西，在这里重新聚齐。跨轮对话的历史，现在明确保存在 CLI 的 `messages` 变量里：每次 run 结束，就用返回的新数组替换它。
+
+这一层只负责接线：
+
+```text
+CLI
+ └─ runAgent
+     ├─ callModelAnthropic
+     └─ tools
+         └─ nodeEnv
+```
+
+这张图只画了已经写出来的代码。没有 Runtime、Provider Manager，也没有事件总线。
+
+## 手写类型退休
+
+现在可以删掉 `src/types.ts` 了。
+
+删之前，值得逐条看一下这几十行各自去了哪里。它们是前四章一个字一个字敲出来的，看清去向比一句“都被 SDK 取代了”更有用。
+
+大多数类型一一对应，换个名字就退休：
+
+| 我们手写的 | SDK 的 |
+| --- | --- |
+| `TextBlock` / `ToolUseBlock` | `Anthropic.TextBlockParam` / `Anthropic.ToolUseBlockParam` |
+| `ToolResultBlock` | `Anthropic.ToolResultBlockParam` |
+| `ContentBlock` | `Anthropic.ContentBlockParam` |
+| `MessageParam` / `Message` | `Anthropic.MessageParam` / `Anthropic.Message` |
+| `ToolDefinition` | `Anthropic.Tool` |
+
+有两个类型不退休，因为 SDK 里没有对应的东西：
+
+- `Tool`：`definition` 加 `execute` 是**我们自己**的概念，协议里并没有“执行函数”。它跟着 `execute()` 搬到 `tools.ts`。
+- `ProcessError`：它属于 Node，不属于 API。它搬到 `env.ts`。
+
+SDK 只管它自己那一侧。边界之外的东西，仍然要我们自己命名。
+
+最有意思的是第三类：**我们从没声明过，但 SDK 已经帮我们写好了的含义。** 这一类不改代码也能用上，只是以前不知道它们存在。
+
+- **`Anthropic.StopReason`**：我们写的是 `stop_reason: string | null`。SDK 写的是七个字面量的联合类型：`'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'pause_turn' | 'refusal' | 'model_context_window_exceeded'`。于是 loop 里那句 `unexpected stop reason` 有了准确的意思：不是“遇到了未知情况”，而是“另外五种我们还没处理”。在编辑器里点开类型，就能看到是哪五种。
+- **`Anthropic.Tool.InputSchema`**：我们手写的 `input_schema`，把 `properties` 限死成 `{ type: 'string', description }`，因为当时五个工具只收字符串参数。SDK 的版本是任意 JSON Schema。换过去等于**解除限制**：以后想给工具加一个数字参数或一组枚举值，不用先回来改类型。
+- **`ToolResultBlockParam.content`**：我们写死成 `string`。SDK 是 `string | Array<TextBlockParam | ImageBlockParam | …>`。我们仍然只用 string 这一种，但现在知道了：“工具返回一张图给模型看”是协议本来就支持的。
+- **`Anthropic.Usage`**：我们只声明了 `input_tokens` 和 `output_tokens`。SDK 的版本还有 `cache_read_input_tokens`、`cache_creation` 等字段。第二部分讲 prompt caching（提示词缓存）时会用到它们。
+- **错误类型：我们一个都没声明过。** fetch 版表达失败的全部手段，就是检查 `res.ok`，再 `throw new Error(状态码 + 文本)`，也就是一个字符串。SDK 给的是一组错误类：
+  - `RateLimitError`（429）
+  - `APIConnectionError` 与 `APIConnectionTimeoutError`
+  - `BadRequestError`（400）
+  - `InternalServerError`
+  - abort 时抛出的 `APIUserAbortError`
+
+  这是这次替换里最容易被忽略、却最有价值的一项。“被限流了，等一下再试”和“请求本身就错了，重试多少次都一样”，就靠这些类来区分。第二部分做重试和 Ctrl+C 时，全靠它们。
+
+再举一个反例，免得对类型期待过高。`Anthropic.Model` 看起来能管住模型名，但它的末尾兜了一个 `(string & {})`。它能给你自动补全，却**拦不住拼写错误**：`'claude-haiku-4.5'` 照样能编译通过。类型能帮你记住协议里有什么，但不能帮你确认某个字符串写对了。
+
+## 把“行为没变”固定下来
+
+回到前面那份“不改的东西”清单。现在可以写那个之前写不出来的检查了：
+
+- 模型换成一段录好的响应；
+- 文件和命令换成内存里的假实现。
+
+录的是上一章那次真实运行的骨架。那次运行的前几步是：
+
+1. `npm test` 扑空；
+2. `ls` 看目录；
+3. 读到测试文件；
+4. `node --test` 撞上 `ERR_MODULE_NOT_FOUND`；
+5. 补上 `format.js`；
+6. 修改 `cart.js`；
+7. 再跑测试。
+
+我们从中挑出会走到不同代码分支的五步，录下来。
+
+创建 `src/agent.test.ts`：
+
+```ts title="src/agent.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type Anthropic from '@anthropic-ai/sdk'
+import { runAgent } from './agent.js'
+import type { ExecutionEnv } from './env.js'
+import type {
+  CallModel,
+  ModelResponse,
+} from './model.js'
+import { tools } from './tools.js'
+
+const CART = 'practice/cart/src/cart.js'
+const FORMAT = 'practice/cart/src/format.js'
+
+test('replays the practice/cart transcript without touching disk', async () => {
+  const files = new Map([
+    [
+      CART,
+      'export function cartTotal(items) {\n' +
+      '  return items.reduce((sum, item) => sum + item.price * item.qty)\n' +
+      '}\n',
+    ],
+  ])
+
+  const env: ExecutionEnv = {
+    readFile: async (path) => {
+      const content = files.get(path)
+      if (content === undefined) {
+        throw new Error(
+          `ENOENT: no such file or directory, open '${path}'`,
+        )
+      }
+      return content
+    },
+    writeFile: async (path, content) => {
+      files.set(path, content)
+    },
+    exec: async () => {
+      const fixed =
+        files.has(FORMAT) &&
+        (files.get(CART) ?? '').includes('item.qty, 0)')
+
+      return fixed
+        ? { code: 0, stdout: '# pass 3\n# fail 0', stderr: '' }
+        : { code: 1, stdout: '# pass 0\n# fail 3', stderr: 'ERR_MODULE_NOT_FOUND' }
+    },
+    execFile: async () => ({
+      code: 1,
+      stdout: '',
+      stderr: '',
+    }),
+  }
+
+  const recorded: ModelResponse[] = [
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'toolu_read',
+        name: 'read_file',
+        input: { path: FORMAT },
+      }],
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 100, output_tokens: 20 },
+    },
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'toolu_write',
+        name: 'write_file',
+        input: {
+          path: FORMAT,
+          content:
+            'export function formatPrice(value) {\n' +
+            '  return `¥${value.toFixed(2)}`\n' +
+            '}\n',
+        },
+      }],
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 140, output_tokens: 60 },
+    },
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'toolu_edit',
+        name: 'edit_file',
+        input: {
+          path: CART,
+          old_string: '  return items.reduce((sum, item) => sum + item.price * item.qty)',
+          new_string: '  return items.reduce((sum, item) => sum + item.price * item.qty, 0)',
+        },
+      }],
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 200, output_tokens: 40 },
+    },
+    {
+      content: [{
+        type: 'tool_use',
+        id: 'toolu_test',
+        name: 'bash',
+        input: { command: 'cd practice/cart && node --test' },
+      }],
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 240, output_tokens: 20 },
+    },
+    {
+      content: [{
+        type: 'text',
+        text: '补上了 format.js，并给 reduce 加上初始值 0，三个测试全部通过。',
+      }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 300, output_tokens: 30 },
+    },
+  ]
+
+  const callModel: CallModel = async () => {
+    const next = recorded.shift()
+    if (!next) throw new Error('no recorded response left')
+    return next
+  }
+
+  const input: Anthropic.MessageParam[] = [
+    {
+      role: 'user',
+      content: '跑一下 practice/cart 的测试，挂了就修好。',
+    },
+  ]
+
+  const messages = await runAgent({
+    messages: input,
+    callModel,
+    tools,
+    env,
+  })
+
+  const toolResults = messages
+    .filter(
+      (message) =>
+        message.role === 'user' &&
+        typeof message.content !== 'string',
+    )
+    .flatMap(
+      (message) =>
+        message.content as Anthropic.ToolResultBlockParam[],
+    )
+
+  assert.equal(recorded.length, 0)
+  assert.equal(input.length, 1)
+  assert.match(files.get(CART) ?? '', /item\.qty, 0\)/)
+  assert.equal(toolResults.length, 4)
+  assert.equal(toolResults[0]?.is_error, true)
+})
+```
+
+第一步是一次 `read_file`，读不到 `format.js`，`env.readFile()` 抛出 ENOENT。
+
+上一章那次运行里，模型也撞了两次工具异常，然后自己绕了过去。把这一步录进来，不是为了制造故障。原因是：**这条 catch 分支只有在工具抛异常时才会走到**，而它恰好是重构时最容易被顺手删掉的一段。如果删掉它，测试会立刻挂在 `is_error` 那条断言上，不用等到下次真跑 agent 才发现。
+
+一共五条断言，正好对上前面那份清单：
+
+1. 录好的五轮全部被用完，说明循环确实走到 `end_turn` 才停；
+2. 输入数组没有被原地追加；
+3. 文件确实被改了；
+4. 四条 tool result 都回到了下一轮的 messages；
+5. 第一条 tool result 带着 `is_error`。
+
+在 `package.json` 里加两个脚本：
+
+```json title="package.json"
+{
+  "scripts": {
+    "dev": "tsx --env-file-if-exists=.env src/cli.ts",
+    "test": "tsx --test src/agent.test.ts",
+    "typecheck": "tsc --noEmit"
+  }
+}
+```
+
+然后运行：
+
+```bash
+npm test
+npm run typecheck
+```
+
+三毫秒。不联网，不花钱，也不碰你工作区里的任何文件。
+
+但也要说清楚它**没有**证明什么。这里的 `callModel` 被换成了一个从数组里取值的函数，所以 `model.ts` 一行都没有执行。下面这些事，这个测试全都不知道：
+
+- 请求体拼得对不对；
+- `tool_choice` 会不会被 API 拒绝；
+- `stop_reason` 的取值是不是我们以为的那几种。
+
+就算把 `model.ts` 删掉，它照样是绿的。它固定住的是 loop 和工具，不是 SDK。
+
+（这种“先把现有行为固定住，再动手改”的测试有个名字，叫 characterization test（特征测试）。它不表达代码**应该**怎样，只记录代码**现在就是**这样。所以它防的是重构时把东西改坏，防不了你一开始就写错。）
+
+## 再让 SDK 跑一次同样的任务
+
+SDK 那一半要另外验证。真实模型会不会像我们录的那样走，也得跑一次才知道。
+
+先把上一章的练习项目复位：
+
+```bash
+git checkout -- code/practice/cart && git clean -fd code/practice/cart
+```
+
+从 `code/` 启动 CLI：
+
+```bash
+npm run dev
+```
+
+给它和上一章完全相同的任务：
+
+```text
+you> 跑一下 practice/cart 的测试，挂了就修好。
+```
+
+SDK 版的一次运行，会看到同样的结构（同样只列出它调用了什么、拿到了什么）：
+
+```text
+tool_use> bash: {"command":"npm test"}
+tool_result> exit code: 1 ... Missing script: "test"
+
+tool_use> bash: {"command":"ls -la practice/cart"}
+tool_result> src  test
+
+tool_use> read_file: {"path":"practice/cart/test/cart.test.js"}
+tool_result> import { formatPrice } from '../src/format.js' ...
+
+tool_use> bash: {"command":"cd practice/cart && node --test"}
+tool_result> exit code: 1 ... ERR_MODULE_NOT_FOUND: src/format.js
+
+tool_use> write_file: {"path":"practice/cart/src/format.js", ...}
+tool_result> wrote 72 bytes to practice/cart/src/format.js
+
+tool_use> edit_file: {"path":"practice/cart/src/cart.js", ...}
+tool_result> edited practice/cart/src/cart.js
+
+tool_use> bash: {"command":"cd practice/cart && node --test"}
+tool_result> exit code: 0 ... # pass 3
+
+claude> 补上了 format.js，并给 reduce 加了初始值，三个测试都过了。
+```
+
+调用顺序不会和上一章逐字相同。这里检查的是结果和协议：
+
+- SDK 请求能收到 `tool_use`。
+- 本地执行结果能作为 `tool_result` 回传。
+- 模型可以连续调用工具，直到 `end_turn`。
+- `practice/cart` 被修好，三个测试全部通过。
+
+fetch 版和 SDK 版的 HTTP 细节并不完全相同。SDK 还会自己处理超时、重试和错误类型。我们要证明的是：换掉模型调用的实现之后，同一套 agent loop 和同一批工具，仍然能完成同一个任务。
+
+到这里，fetch 可以从正文的实现里退休了。前四章写的 HTTP 代码不是白写的：
+
+- 它让我们知道 SDK 现在替我们做了什么；
+- 下次排查请求错误时，我们不必把 SDK 当黑盒。
+
+## 第一部分完成
+
+从第二章开始，我们依次让程序获得了四样东西：
+
+```text
+tool schema
+    ↓
+tool_use / tool_result
+    ↓
+agent loop
+    ↓
+本地文件与命令
+```
+
+这一章没有给 agent 增加新能力。它做的是把已经跑通的流程固定下来：
+
+- 手写的 HTTP 层交给了 SDK；
+- 写死的三处实现变成了参数；
+- `runAgent()` 只负责一次 run，输入和输出的范围很清楚；
+- 前面那份“不改的东西”清单，现在有一个三毫秒的测试守着。
+
+当前的程序还有这些缺口：
+
+- 不知道自己在哪个目录，也不知道项目有什么约定；
+- 写文件和执行命令之前，不会问你一句；
+- 模型一直请求工具时，循环会一直跑下去。
+
+好在现在不用重写核心 loop，就能逐个补上这些缺口。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/model.ts',
+      items: [
+        { name: 'CallModel', note: '模型调用的最小函数边界' },
+        { name: 'callModelAnthropic()', note: '用官方 SDK 调用 Messages API，函数体只有一次 create()' },
+        { name: 'ModelResponse', note: 'loop 真正消费的三个字段：content、stop reason、usage；字段名沿用 SDK，不做转换' },
+      ],
+    },
+    {
+      path: 'src/env.ts',
+      items: [
+        { name: 'ExecutionEnv', note: '工具当前需要的四个文件与进程动作' },
+        { name: 'nodeEnv', note: '基于 Node API 的正常运行实现' },
+        { name: 'settleCommand()', note: '把非零退出收成普通结果，替掉两处 try/catch' },
+      ],
+    },
+    {
+      path: 'src/agent.test.ts',
+      items: [
+        { name: 'transcript replay', note: '无网络、无磁盘回放 ENOENT → write → edit → bash → end_turn' },
+      ],
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/agent.ts',
+      items: [
+        { name: 'runAgent()', note: '循环体不变；模型、工具和环境改从入参进来，新的 messages 数组从返回值交回' },
+      ],
+    },
+    {
+      path: 'src/tools.ts',
+      items: [
+        { name: 'Tool', note: '定义换成 SDK 的 Anthropic.Tool，execute 多收一个 env' },
+        { name: '本地工具', note: '通过 ExecutionEnv 执行副作用；grep 的退出码 1 判断原地保留' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: 'composition root', note: '连接 callModelAnthropic、tools 与 nodeEnv，并持有跨轮 messages' },
+      ],
+    },
+    {
+      path: 'package.json',
+      items: [
+        { name: '@anthropic-ai/sdk', note: '接管 Messages API 的 HTTP 与完整协议类型' },
+        { name: 'test / typecheck', note: '固定回放验收与类型检查入口' },
+      ],
+    },
+  ]}
+  summary="SDK 版 agent 和 fetch 版跑同一个 coding loop：runAgent 不持有跨 run 状态，模型调用和本地执行都能被确定性替换，工具异常仍然以 is_error 回到模型。"
+>
+本章删除了 `src/types.ts`：wire types（线上传输的数据类型）由 SDK 取代，`Tool` 搬进 `tools.ts`，`ProcessError` 搬进 `env.ts`。
+</ChapterMilestone>
+
+## 章末修正：给完整的工具调用留出输出空间
+
+最初的 `max_tokens: 1024` 够短回答用，却很容易截断 `write_file` 调用，因为这种调用要带上整份文件内容。
+
+截断时，模型可能以 `max_tokens` 停下。半截的工具参数，组不成一次合法的工具调用回合。所以当前 checkpoint（冻结的代码版本）把主请求的上限改成了 `8192`。
+
+这只是输出上限，不是预付 token。账单仍然按实际生成的量计算。
+
+这里只是先把可用空间加大，并不代表截断问题都解决了。`max_tokens` 这种停止原因仍然需要单独处理和收尾。这条路径做完之前，不能把“上限提高了”说成“不会再截断了”。

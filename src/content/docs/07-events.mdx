@@ -1,0 +1,595 @@
+---
+title: '07 · 事件与运行结果'
+description: '把 runAgent 从终端打印器改成可复用 runtime，并守住流式 partial 与已提交 messages 的边界'
+---
+
+第 06 章的 `runAgent` 仍然直接往终端打印。调用方只能靠猜，判断这次 run 有没有完成。
+
+本章只做一件事：
+
+- runtime 发出事件，并返回一个 `RunResult`；
+- CLI 负责把事件画到终端上；
+- 同时把模型调用改成流式。
+
+## 能力边界与控制流
+
+```text
+SDK stream ──text delta──> onEvent(text_delta) ──> CLI renderer
+     │
+     └──finalMessage()──> 完整 Message ──> messages / tool dispatch
+
+runAgent() ──> RunResult { messages, usageDelta } & RunOutcome
+```
+
+本章不做 spinner（加载动画）、流式 Markdown，也不做事件总线。最小的事件只有四种：`text_delta`、`tool_start`、`tool_end`、`run_end`。
+
+屏幕上显示的 partial（生成到一半的片段）只是临时显示。只有 `finalMessage()` 成功返回之后，完整的 assistant message 才能进入历史。
+
+### SDK 在背后怎样拼出 tool use
+
+Messages API 的一条典型流，不是不断吐出完整的 Message，而是一组有顺序的 SSE（服务器推送事件）：
+
+```text
+message_start                         input usage 可见
+  → content_block_start               text / tool_use block 开始
+  → content_block_delta × N
+      ├─ text_delta                   文本片段
+      └─ input_json_delta             tool input 的 partial_json
+  → content_block_stop
+  → message_delta                     stop_reason、最终 output usage
+  → message_stop
+```
+
+工具调用的参数是这样一点点到达的：
+
+1. tool use 刚开始时，`input` 可能还是 `{}`。
+2. 后面的 `input_json_delta.partial_json` 只是 JSON 字符串的碎片。单独一片，不保证能 `JSON.parse`。
+3. SDK 按 index 把同一个 block 的碎片追加进缓冲区。block 完成后，SDK 提供解析好的 `input`。
+4. `finalMessage()` 最后返回拼好的完整 Message。
+
+所以本章只订阅 `text` 用于即时显示。工具参数始终从最终的 Message 里读。
+
+usage 也不是一开始就全部拿得到：`message_start` 带着输入侧的计数，`message_delta` 再更新最终的输出计数。本章统一从 `finalMessage()` 取用量，第三部分再拆开看 cache usage。
+
+### thinking 块与本 loop 的关系
+
+到目前为止，assistant 的内容块只有两种：`text` 和 `tool_use`。
+
+如果换成一个开启了 extended thinking（扩展思考）的模型，会多出两种：
+
+- `thinking`：带一个 `signature` 字段；
+- `redacted_thinking`：带一个不透明的 `data` 字段。
+
+它们不是给人看的装饰，而是必须原样搬回去的凭证。
+
+这条约束来自一个容易被略过的定义：**整个 tool use 循环，在模型看来是一个 assistant turn**，而不是很多个。在这个 turn 结束之前，里面的 thinking 块必须原封不动地回传：
+
+- 不能重新排序；
+- 不能编辑；
+- 不能只回传一部分。
+
+否则请求会返回 400，被直接拒绝。turn 进行到一半时，也不能切换思考开关。切了不会报错，但那一次请求会悄悄地不再思考。
+
+本章的 loop 恰好满足这条约束。但要说清楚它为什么满足：
+
+```ts
+messages.push({
+  role: 'assistant',
+  content: message.content, // 整块搬运，不做任何过滤
+})
+```
+
+`message.content` 是整块推回历史的，thinking 块连同 signature 也就一起进去了。这是“只提交 `finalMessage()`”这条规则顺带的结果，并不是专门为 thinking 设计的。
+
+之所以要把它写下来，是因为**反过来的写法看上去更自然**：任何“按 type 挑出需要的块，再重新拼一个 assistant content”的代码，都会破坏它。第 12 章的压缩和第 13 章的持久化都要正面回答这个问题，而且两章的答案不一样。
+
+这里有两个配套的陷阱：
+
+- 只判断 `block.type === 'thinking'`，会**悄悄丢掉** `redacted_thinking`。这两种块必须一起处理：过滤、序列化、校验，都不能只写一半。
+- 历史里的 thinking 块保留多少，不同模型不一样。较新的 Opus 和 Sonnet 会保留历史上各个 turn 的 thinking 块，并按 input 计费。本书用的 Haiku 4.5 及更早的模型，只保留最后一个 turn，更早的块由 API 自动去掉，你不需要、也不应该自己动手删。换模型时要重新核对这一条：它影响的是账单怎么算，不只是行为细节。
+
+### 本书为什么不默认打开 thinking
+
+打开它要付三样代价，而这三样恰好都和前面刚建立的东西有关：
+
+- **token 上限**：`budget_tokens` 最小是 1024，而且必须小于 `max_tokens`（只有 interleaved thinking 例外）。当前的 `max_tokens: 8192` 在数值上已经容得下合法的 budget。但本章仍然不启用 thinking，因为它会改变事件、历史和缓存的行为。不能因为上限够用，就顺手打开。
+- **计费**：thinking token 按 **output** 计费。第 10 章要帮你建立的成本感觉，前提是模型不思考。要知道其中多少是内部推理，只能看 `usage.output_tokens_details.thinking_tokens`。
+- **采样参数受限**：在较新的模型上，只要 `temperature`、`top_p`、`top_k` 不是默认值，请求一律返回 400，和开不开思考无关。在较老的模型上，开启思考之后 `temperature` 和 `top_k` 不能用。第 21 章有一条规则是冻结 temperature，这条规则会因此多一个边界条件。
+
+所以本书的立场是：**协议上无条件兼容，是否启用由你选。**
+
+- 正文的 `model.ts` 不打开 thinking。
+- 但凡是会碰到内容块的地方，都必须假设这两种块可能出现：压缩时怎么切、Session 怎么校验、子 agent 怎么搬运历史。
+
+理由很简单：兼容它只要十几行代码；不兼容的话，读者换个模型就会丢掉整份会话历史。第 13 章会展示这个失败的具体样子。
+
+想自己试，只改 `callModelAnthropic` 里的这一处，其余代码一行不动：
+
+```ts
+const stream = client.messages.stream({
+  model: MODEL,
+  max_tokens: 4096, // 必须大于 budget_tokens
+  thinking: {
+    type: 'enabled',
+    budget_tokens: 2048, // 下限 1024
+  },
+  // 开启后不要再传 temperature / top_k
+  system: request.system,
+  messages: request.messages,
+  tools: request.tools,
+  tool_choice: {
+    // 手动思考模式只接受 auto 或 none，不能强制某个工具
+    type: 'auto',
+    disable_parallel_tool_use: false,
+  },
+})
+```
+
+屏幕上不会有任何变化。本章只订阅了 `text` 事件，思考过程一个字也不会显示。让它显示出来，是第六部分 renderer（渲染器）的事；让它不被弄坏，从这一章就开始了。
+
+## 完整代码增量
+
+替换 `src/model.ts`。从本章开始，模型边界接收一个请求对象。这样后面加取消和重试时，不用反复调整位置参数：
+
+```ts title="src/model.ts"
+import Anthropic from '@anthropic-ai/sdk'
+
+const MODEL = 'claude-haiku-4-5'
+const client = new Anthropic()
+
+export type ModelResponse = {
+  content: Anthropic.ContentBlockParam[]
+  stop_reason: Anthropic.StopReason | null
+  usage: {
+    input_tokens: number
+    output_tokens: number
+  }
+}
+
+export type ModelRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: string
+  onTextDelta(delta: string): void
+}
+
+export type CallModel = (
+  request: ModelRequest,
+) => Promise<ModelResponse>
+
+export const callModelAnthropic: CallModel = async (
+  request,
+) => {
+  const stream = client.messages.stream({
+    model: MODEL,
+    max_tokens: 8192,
+    system: request.system,
+    messages: request.messages,
+    tools: request.tools,
+    tool_choice: {
+      type: 'auto',
+      disable_parallel_tool_use: false,
+    },
+  })
+
+  stream.on('text', (delta) => {
+    request.onTextDelta(delta)
+  })
+
+  const message = await stream.finalMessage()
+
+  return {
+    content: message.content,
+    stop_reason: message.stop_reason,
+    usage: {
+      input_tokens: message.usage.input_tokens,
+      output_tokens: message.usage.output_tokens,
+    },
+  }
+}
+```
+
+替换 `src/agent.ts`。注意两处“要么全部提交、要么都不提交”的地方：
+
+- `end_turn` 时，只提交完整的响应；
+- `tool_use` 时，要等这一轮所有工具结果都生成好，再一次性 push assistant 消息和对应的 tool_result。
+
+```ts title="src/agent.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { ExecutionEnv } from './env.js'
+import type { CallModel } from './model.js'
+import type { Tool } from './tools.js'
+
+export type Usage = {
+  inputTokens: number
+  outputTokens: number
+}
+
+export type AgentError = {
+  code: string
+  message: string
+}
+
+export type RunOutcome =
+  | { reason: 'done' }
+  | { reason: 'max_turns' }
+  | { reason: 'failed'; error: AgentError }
+
+export type RunResult = {
+  messages: Anthropic.MessageParam[]
+  usageDelta: Usage
+} & RunOutcome
+
+export type ToolEventResult = {
+  content: string
+} & (
+  | { isError: false }
+  | { isError: true; error: AgentError }
+)
+
+export type AgentEvent =
+  | { type: 'text_delta'; text: string }
+  | {
+      type: 'tool_start'
+      id: string
+      name: string
+      input: unknown
+    }
+  | {
+      type: 'tool_end'
+      id: string
+      name: string
+      result: ToolEventResult
+    }
+  | {
+      type: 'run_end'
+      usageDelta: Usage
+    } & RunOutcome
+
+type RunAgentOptions = {
+  messages: Anthropic.MessageParam[]
+  system: string
+  callModel: CallModel
+  tools: Tool[]
+  env: ExecutionEnv
+  maxTurns?: number
+  onEvent?(event: AgentEvent): void
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error)
+}
+
+async function executeToolCall(
+  toolUse: Anthropic.ToolUseBlockParam,
+  opts: RunAgentOptions,
+): Promise<ToolEventResult> {
+  const tool = opts.tools.find(
+    (candidate) =>
+      candidate.definition.name === toolUse.name,
+  )
+
+  if (!tool) {
+    return {
+      isError: true,
+      error: {
+        code: 'UNKNOWN_TOOL',
+        message: `Unknown tool: ${toolUse.name}`,
+      },
+      content: `Unknown tool: ${toolUse.name}`,
+    }
+  }
+
+  try {
+    return {
+      isError: false,
+      content: await tool.execute(toolUse.input, opts.env),
+    }
+  } catch (error) {
+    return {
+      isError: true,
+      error: {
+        code: 'TOOL_EXECUTION_FAILED',
+        message: errorMessage(error),
+      },
+      content: errorMessage(error),
+    }
+  }
+}
+
+export async function runAgent(
+  opts: RunAgentOptions,
+): Promise<RunResult> {
+  const messages = [...opts.messages]
+  const usageDelta: Usage = {
+    inputTokens: 0,
+    outputTokens: 0,
+  }
+  const definitions = opts.tools.map(
+    (tool) => tool.definition,
+  )
+  const maxTurns = opts.maxTurns ?? 12
+
+  const finish = (outcome: RunOutcome): RunResult => {
+    const result: RunResult = {
+      messages,
+      usageDelta,
+      ...outcome,
+    }
+
+    opts.onEvent?.({
+      type: 'run_end',
+      usageDelta: { ...usageDelta },
+      ...outcome,
+    })
+
+    return result
+  }
+
+  try {
+    for (let turn = 1; turn <= maxTurns; turn += 1) {
+      const message = await opts.callModel({
+        messages,
+        tools: definitions,
+        system: opts.system,
+        onTextDelta: (text) => {
+          opts.onEvent?.({ type: 'text_delta', text })
+        },
+      })
+
+      usageDelta.inputTokens += message.usage.input_tokens
+      usageDelta.outputTokens += message.usage.output_tokens
+
+      if (message.stop_reason === 'end_turn') {
+        messages.push({
+          role: 'assistant',
+          content: message.content,
+        })
+        return finish({ reason: 'done' })
+      }
+
+      if (message.stop_reason !== 'tool_use') {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'UNEXPECTED_STOP_REASON',
+            message: `Unexpected stop reason: ${message.stop_reason}`,
+          },
+        })
+      }
+
+      const toolUses = message.content.filter(
+        (block): block is Anthropic.ToolUseBlockParam =>
+          block.type === 'tool_use',
+      )
+
+      if (toolUses.length === 0) {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'MISSING_TOOL_USE',
+            message: 'stop_reason is tool_use but no tool_use block was found',
+          },
+        })
+      }
+
+      const toolResults: Anthropic.ToolResultBlockParam[] = []
+
+      for (const toolUse of toolUses) {
+        opts.onEvent?.({
+          type: 'tool_start',
+          id: toolUse.id,
+          name: toolUse.name,
+          input: toolUse.input,
+        })
+
+        const result = await executeToolCall(toolUse, opts)
+
+        opts.onEvent?.({
+          type: 'tool_end',
+          id: toolUse.id,
+          name: toolUse.name,
+          result,
+        })
+
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: result.content,
+          ...(result.isError ? { is_error: true } : {}),
+        })
+      }
+
+      messages.push(
+        {
+          role: 'assistant',
+          content: message.content,
+        },
+        {
+          role: 'user',
+          content: toolResults,
+        },
+      )
+    }
+
+    return finish({ reason: 'max_turns' })
+  } catch (error) {
+    return finish({
+      reason: 'failed',
+      error: {
+        code: 'RUN_FAILED',
+        message: errorMessage(error),
+      },
+    })
+  }
+}
+```
+
+替换 `src/cli.ts`。CLI 现在只是一个输入外壳，加一个最小的 renderer：
+
+```ts title="src/cli.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import readline from 'node:readline/promises'
+import {
+  runAgent,
+  type AgentEvent,
+} from './agent.js'
+import { nodeEnv } from './env.js'
+import { callModelAnthropic } from './model.js'
+import { buildSystemPrompt } from './system.js'
+import { tools } from './tools.js'
+
+if (!process.env.ANTHROPIC_API_KEY) {
+  console.error('Please set ANTHROPIC_API_KEY')
+  process.exit(1)
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout,
+})
+
+let messages: Anthropic.MessageParam[] = []
+
+function renderEvent(event: AgentEvent): void {
+  switch (event.type) {
+    case 'text_delta':
+      process.stdout.write(event.text)
+      return
+    case 'tool_start':
+      console.log(
+        `\ntool_use> ${event.name}: ${JSON.stringify(event.input)}`,
+      )
+      return
+    case 'tool_end':
+      console.log(
+        `${event.result.isError ? 'tool_error' : 'tool_result'}> ${event.result.content}`,
+      )
+      return
+    case 'run_end':
+      console.log(
+        `\n  · ${event.usageDelta.inputTokens} in / ${event.usageDelta.outputTokens} out · ${event.reason}`,
+      )
+      if (event.reason === 'failed') {
+        console.log(`error> [${event.error.code}] ${event.error.message}`)
+      }
+  }
+}
+
+console.log(
+  'model: claude-haiku-4-5 (input /exit to exit)',
+)
+
+while (true) {
+  const line = (await rl.question('you> ')).trim()
+  if (line === '/exit') break
+  if (line === '') continue
+
+  const system = await buildSystemPrompt(nodeEnv)
+  const input = [
+    ...messages,
+    { role: 'user' as const, content: line },
+  ]
+
+  const result = await runAgent({
+    messages: input,
+    system,
+    callModel: callModelAnthropic,
+    tools,
+    env: nodeEnv,
+    onEvent: renderEvent,
+  })
+
+  messages = result.messages
+}
+
+rl.close()
+```
+
+## 自动化测试与故障注入
+
+现有的 fake `CallModel`（假模型调用）改为接收 `ModelRequest`。至少新增下面两个断言；完整测试仍然要跑所有旧的工具回归测试：
+
+```ts title="src/agent.test.ts"
+test('emits ordered events and returns usage', async () => {
+  const events: AgentEvent[] = []
+  const callModel: CallModel = async (request) => {
+    request.onTextDelta('done')
+    return {
+      content: [{ type: 'text', text: 'done' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 7, output_tokens: 2 },
+    }
+  }
+
+  const result = await runAgent({
+    messages: [{ role: 'user', content: 'hi' }],
+    system: 'test',
+    callModel,
+    tools: [],
+    env,
+    onEvent: (event) => events.push(event),
+  })
+
+  assert.equal(result.reason, 'done')
+  assert.deepEqual(result.usageDelta, {
+    inputTokens: 7,
+    outputTokens: 2,
+  })
+  assert.deepEqual(events.map((event) => event.type), [
+    'text_delta',
+    'run_end',
+  ])
+})
+
+test('does not commit a partial assistant message', async () => {
+  const input = [{ role: 'user' as const, content: 'hi' }]
+  const callModel: CallModel = async (request) => {
+    request.onTextDelta('half sentence')
+    throw new Error('stream interrupted')
+  }
+
+  const result = await runAgent({
+    messages: input,
+    system: 'test',
+    callModel,
+    tools: [],
+    env,
+  })
+
+  assert.equal(result.reason, 'failed')
+  assert.deepEqual(result.messages, input)
+  assert.deepEqual(result.error, {
+    code: 'RUN_FAILED',
+    message: 'stream interrupted',
+  })
+})
+```
+
+```bash
+npm test
+npm run typecheck
+```
+
+真实验收分两步：
+
+1. 让模型先输出一段文本，再调用工具。终端上的文字应该边生成边显示。
+2. 中途断网一次。屏幕上可以留下半句话，但下一轮的历史里不能出现这半句，renderer 也不能把已经显示过的内容重新打印一遍。
+
+## 已验证的边界
+
+- **流中断后把半句写进历史**。只提交 `finalMessage()`；中断测试断言 messages 不变。
+- **`tool_use` 已入历史但结果缺失**。先暂存全部结果，再原子 push assistant/user 配对。
+- **max turns 只能靠解析日志判断**。`RunResult.reason === 'max_turns'`。
+
+## 章末修正：输出上限也会影响事件的含义
+
+后来把主请求的 `max_tokens` 从 1024 提高到了 8192，给带着整份文件 JSON 的工具调用留出空间。
+
+这里要记住的不是“上限越大越好”，而是：输出上限、`stop_reason` 和历史提交，必须放在一起设计。
+
+- 8192 只是降低了常见的截断概率。
+- 真的遇到 `max_tokens` 时，仍然要有单独的收尾处理。
+- 不能把半截的可见输出当成一个完整的 assistant turn。

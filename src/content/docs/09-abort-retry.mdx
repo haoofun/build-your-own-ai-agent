@@ -1,0 +1,2797 @@
+---
+title: '09 · 重试、取消与清理'
+description: '对流式请求做有限安全重试，并让同一个 AbortSignal 穿过模型、审批、文件和整个子进程组'
+---
+
+第 08 章能拒绝危险操作，但还管不住运行中出的故障。比如：
+
+- 遇到 429（请求太频繁），整个 run 直接终止。
+- 按 Ctrl+C，可能只停了 CLI，`sleep` 还在后台跑。
+
+本章补上第二部分的最后一块：有限次数的重试，以及从头到尾都能生效的取消。
+
+## 能力边界与控制流
+
+```text
+SIGINT
+  → AbortController.abort()
+  → system / model stream / backoff / approval / tool / child process group
+  → runAgent returns { reason: 'aborted', committed messages only }
+  → 下一次 prompt 新建 AbortController，当前会话继续
+
+model failure before first delta → retryable? → Retry-After / backoff+jitter
+model failure after first delta  → 不重试，避免半句重复
+```
+
+重试的规则是：
+
+- 默认最多重试两次。
+- 只处理这几类错误：连接错误、408、409、429 和 5xx。
+- 显式关闭 SDK 自带的重试，避免两层重试的次数相乘。
+- 取消不算失败，不重试。
+- 只要流已经输出过文本 delta（流式返回的一小段文字），就不自动重新请求。
+
+### 重试的范围由副作用决定
+
+本章只重试一次模型请求，而且有两个前提：
+
+1. 这次请求还没输出任何 text delta。
+2. 还没开始执行工具。
+
+不能把同样的重试套在整个 `runAgent` 外面。因为 run 可能已经写过文件、执行过命令，从头再跑一遍，这些副作用就会重复发生。
+
+有几个词经常被混着用，要分开看：
+
+- **side-effect-free**（无副作用）：read/list/grep 通常属于这一类。重复执行不改变外部状态，但两次读之间，文件内容可能已经变了。
+- **idempotent**（幂等）：执行一次和执行多次，最终结果相同。比如把文件写成同一份内容，从狭义上看是幂等的，但它仍然需要审批。
+- **replay-safe**（可以放心重放）：`edit_file` 和任意的 Bash 命令，默认都不能证明自己能放心重放。
+
+“要不要审批”和“能不能重试”是两个相关但不同的问题，不能共用一个 `safe: boolean` 来表示。
+
+`maxRetries: 2` 是每次调用的额度。默认最多 12 个 turn，所以理论上最多是 12 次初始模型请求加 24 次重试，一共 36 次请求。
+
+- `maxTurns` 保证总次数有上限。
+- 关闭 SDK 自带的重试，避免两层次数相乘。
+- 整个 run 的总重试额度、熔断（连续失败后暂停请求）、工具的幂等键，都明确留到以后再做。
+
+### 本章怎样决定何时取消、取消后做什么？
+
+本章用的是协作式取消，过程是：
+
+1. CLI 发出通知：“当前 run 应该停了”。
+2. 各层用同一个 `AbortSignal` 检查状态，或者监听取消事件。
+3. 每一层停掉自己负责的工作。
+
+`controller.abort()` 只是把状态改成“已取消”。停止网络请求、清掉计时器、终止外部命令，这些都由收到信号的代码各自完成。
+
+取消策略，就是我们在每个位置选择怎么处理：
+
+| 位置 | 本章的处理 | 为什么这样处理 |
+|---|---|---|
+| CLI 收到 Ctrl+C | 有尚未取消的当前 run 时，调用它的 `controller.abort()` | 先取消本次任务，让当前会话有机会继续 |
+| 准备开始下一轮模型调用、启动命令或执行工具 | 检查取消状态，已取消就不开始新工作 | 避免取消之后继续花钱或产生新副作用 |
+| 正在等待模型、退避计时或权限输入 | 把 signal 传给支持取消的 API，或自己监听 `'abort'` | 等待也要能提前结束 |
+| 正在执行外部命令 | 关闭输入，再逐步发送终止信号 | 外部进程需要实际停止，不能只结束 JavaScript 的等待 |
+| 当前批次工具调用尚未配齐结果 | 已取消的调用返回 `TOOL_ABORTED`，未执行的调用跳过执行并补结果 | 保存合法的 `tool_use / tool_result` 配对 |
+| run 收尾 | 返回 `reason: 'aborted'`，不自动重试；下一次 prompt 新建 controller | 已取消的 signal 不能恢复成未取消状态 |
+
+这里的“取消”不包括回滚。已经写进去的文件、已经执行过的命令，它们造成的结果都还在。
+
+有些底层操作不支持中途取消。这时可以等它返回后检查 signal，阻止下一步。但不能因此说刚才那个操作已经提前停下了。
+
+CLI 还有一个边界，要按代码来理解。下面两种情况，按 Ctrl+C 会直接退出进程：
+
+- 空闲时按 Ctrl+C。
+- 当前 signal 已经取消了，再按一次 Ctrl+C。这种情况不会等下面讲的分段清理完成。
+
+所以，按一次 Ctrl+C 正常取消，和直接退出进程，是两条不同的路。
+
+这条取消路径能走通，有个前提：Ctrl+C 真的能到达我们的处理函数。
+
+在交互式终端里，readline 开着 raw mode（终端不再替程序处理特殊按键）。这时 Ctrl+C 不会被终端翻译成 SIGINT 信号，而是作为一个字节交给 readline。`process.on('SIGINT')` 一次都不会触发。
+
+所以 CLI 把同一个处理函数，在 `process` 和 `rl` 上各注册了一次。原理见本章末尾的《为什么 Ctrl+C 要同时监听 `process` 和 `rl`？》。
+
+## 完整代码增量
+
+替换 `src/model.ts`：
+
+```ts title="src/model.ts"
+import Anthropic from '@anthropic-ai/sdk'
+
+const MODEL = 'claude-haiku-4-5'
+const client = new Anthropic({ maxRetries: 0 })
+
+export type ModelResponse = {
+  content: Anthropic.ContentBlockParam[]
+  stop_reason: Anthropic.StopReason | null
+  usage: {
+    input_tokens: number
+    output_tokens: number
+  }
+}
+
+export type ModelRetry = {
+  attempt: number
+  delayMs: number
+  error: string
+}
+
+export type ModelRequest = {
+  messages: Anthropic.MessageParam[]
+  tools: Anthropic.Tool[]
+  system: string
+  signal: AbortSignal
+  onTextDelta(delta: string): void
+  onRetry?(retry: ModelRetry): void
+}
+
+export type CallModel = (
+  request: ModelRequest,
+) => Promise<ModelResponse>
+
+export const callModelAnthropic: CallModel = async (
+  request,
+) => {
+  const stream = client.messages.stream(
+    {
+      model: MODEL,
+      max_tokens: 8192,
+      system: request.system,
+      messages: request.messages,
+      tools: request.tools,
+      tool_choice: {
+        type: 'auto',
+        disable_parallel_tool_use: false,
+      },
+    },
+    { signal: request.signal },
+  )
+
+  stream.on('text', (delta) => {
+    request.onTextDelta(delta)
+  })
+
+  const message = await stream.finalMessage()
+
+  return {
+    content: message.content,
+    stop_reason: message.stop_reason,
+    usage: {
+      input_tokens: message.usage.input_tokens,
+      output_tokens: message.usage.output_tokens,
+    },
+  }
+}
+```
+
+新建 `src/retry.ts`。`random`、`now` 和 `sleep` 都可以从外部传入，测试时不用真的等两秒：
+
+```ts title="src/retry.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type {
+  CallModel,
+  ModelRequest,
+  ModelResponse,
+} from './model.js'
+
+type Sleep = (
+  delayMs: number,
+  signal: AbortSignal,
+) => Promise<void>
+
+type RetryPolicy = {
+  maxRetries?: number
+  baseDelayMs?: number
+  maxDelayMs?: number
+  random?: () => number
+  now?: () => number
+  sleep?: Sleep
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error)
+}
+
+function errorStatus(error: unknown): number | undefined {
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'status' in error &&
+    typeof error.status === 'number'
+  ) {
+    return error.status
+  }
+
+  return undefined
+}
+
+function errorHeaders(error: unknown): Headers | undefined {
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'headers' in error &&
+    error.headers instanceof Headers
+  ) {
+    return error.headers
+  }
+
+  return undefined
+}
+
+function isRetryable(error: unknown): boolean {
+  if (error instanceof Anthropic.APIUserAbortError) {
+    return false
+  }
+
+  if (error instanceof Anthropic.APIConnectionError) {
+    return true
+  }
+
+  const status = errorStatus(error)
+
+  return status === 408 ||
+    status === 409 ||
+    status === 429 ||
+    (status !== undefined && status >= 500)
+}
+
+const MAX_RETRY_AFTER_MS = 60_000
+
+function retryAfterMs(
+  error: unknown,
+  now: () => number,
+): number | undefined {
+  const headers = errorHeaders(error)
+  if (!headers) return undefined
+
+  const milliseconds = headers.get('retry-after-ms')
+  if (milliseconds !== null) {
+    const parsed = Number(milliseconds)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+
+  const retryAfter = headers.get('retry-after')
+  if (retryAfter === null) return undefined
+
+  const seconds = Number(retryAfter)
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000
+  }
+
+  const date = Date.parse(retryAfter)
+  if (Number.isNaN(date)) return undefined
+
+  return Math.max(0, date - now())
+}
+
+export const abortableSleep: Sleep = async (
+  delayMs,
+  signal,
+) => {
+  signal.throwIfAborted()
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(done, delayMs)
+
+    function cleanup(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
+
+    function done(): void {
+      cleanup()
+      resolve()
+    }
+
+    function onAbort(): void {
+      cleanup()
+      reject(signal.reason)
+    }
+
+    signal.addEventListener('abort', onAbort, {
+      once: true,
+    })
+  })
+}
+
+export async function callModelWithRetry(
+  callModel: CallModel,
+  request: ModelRequest,
+  policy: RetryPolicy = {},
+): Promise<ModelResponse> {
+  const maxRetries = policy.maxRetries ?? 2
+  const baseDelayMs = policy.baseDelayMs ?? 500
+  const maxDelayMs = policy.maxDelayMs ?? 8_000
+  const random = policy.random ?? Math.random
+  const now = policy.now ?? Date.now
+  const sleep = policy.sleep ?? abortableSleep
+  let retries = 0
+
+  while (true) {
+    let sawDelta = false
+
+    try {
+      return await callModel({
+        ...request,
+        onTextDelta: (delta) => {
+          sawDelta = true
+          request.onTextDelta(delta)
+        },
+      })
+    } catch (error) {
+      if (
+        request.signal.aborted ||
+        sawDelta ||
+        retries >= maxRetries ||
+        !isRetryable(error)
+      ) {
+        throw error
+      }
+
+      retries += 1
+
+      const exponential = Math.min(
+        baseDelayMs * 2 ** (retries - 1),
+        maxDelayMs,
+      )
+      const jittered = exponential * (
+        0.75 + random() * 0.25
+      )
+      const serverDelayMs = retryAfterMs(error, now)
+      const delayMs =
+        serverDelayMs !== undefined &&
+        serverDelayMs <= MAX_RETRY_AFTER_MS
+          ? serverDelayMs
+          : Math.round(jittered)
+
+      request.onRetry?.({
+        attempt: retries,
+        delayMs,
+        error: errorMessage(error),
+      })
+
+      await sleep(delayMs, request.signal)
+    }
+  }
+}
+```
+
+替换 `src/env.ts`。主要改了两处：
+
+1. 文件 API 接收 signal。
+2. 执行命令不再用 `execAsync / execFileAsync`，改成共用 `runChild`，用 `spawn` 启动进程。
+
+在 macOS / Linux 上，命令放进一个独立的进程组。停止时依次做三件事：关闭 stdin，发送 `SIGTERM`，最后发送 `SIGKILL`。完整代码后面，按执行顺序解释这次替换：
+
+```ts title="src/env.ts"
+import {
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process'
+import {
+  readFile,
+  readdir,
+  writeFile,
+} from 'node:fs/promises'
+import path from 'node:path'
+
+const COMMAND_TIMEOUT_MS = 30_000
+const MAX_BUFFER_BYTES = 1024 * 1024
+const STDIN_GRACE_MS = 100
+const TERM_GRACE_MS = 1_000
+
+export type CommandResult = {
+  code: number | string
+  stdout: string
+  stderr: string
+}
+
+export type DirectoryEntry = {
+  name: string
+  type: 'file' | 'directory' | 'other'
+}
+
+export type ExecutionEnv = {
+  readonly cwd: string
+  absolutePath(path: string): string
+  readFile(path: string, signal: AbortSignal): Promise<string>
+  writeFile(
+    path: string,
+    content: string,
+    signal: AbortSignal,
+  ): Promise<void>
+  listFiles(
+    path: string,
+    signal: AbortSignal,
+  ): Promise<DirectoryEntry[]>
+  exec(
+    command: string,
+    signal: AbortSignal,
+  ): Promise<CommandResult>
+  execFile(
+    file: string,
+    args: string[],
+    signal: AbortSignal,
+  ): Promise<CommandResult>
+}
+
+type StopReason =
+  | 'aborted'
+  | 'timeout'
+  | 'max_buffer'
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ??
+    new DOMException('The operation was aborted', 'AbortError')
+}
+
+function killProcessTree(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  const pid = child.pid
+  if (pid === undefined) return
+
+  if (process.platform === 'win32') {
+    child.kill(signal)
+    return
+  }
+
+  try {
+    process.kill(-pid, signal)
+  } catch (error) {
+    const code =
+      error !== null &&
+      typeof error === 'object' &&
+      'code' in error
+        ? error.code
+        : undefined
+
+    if (code !== 'ESRCH') {
+      child.kill(signal)
+    }
+  }
+}
+
+async function runChild(
+  cwd: string,
+  file: string,
+  args: string[],
+  shell: boolean,
+  signal: AbortSignal,
+): Promise<CommandResult> {
+  signal.throwIfAborted()
+
+  return await new Promise<CommandResult>((resolve, reject) => {
+    const child = spawn(file, args, {
+      cwd,
+      shell,
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    let outputBytes = 0
+    let settled = false
+    let stopping = false
+    let stopReason: StopReason | undefined
+    let termTimer: NodeJS.Timeout | undefined
+    let killTimer: NodeJS.Timeout | undefined
+
+    const timeoutTimer = setTimeout(() => {
+      stopReason = 'timeout'
+      stopChild()
+    }, COMMAND_TIMEOUT_MS)
+    timeoutTimer.unref()
+
+    function cleanup(): void {
+      clearTimeout(timeoutTimer)
+      if (termTimer) clearTimeout(termTimer)
+      if (killTimer) clearTimeout(killTimer)
+      signal.removeEventListener('abort', onAbort)
+    }
+
+    function finish(result: CommandResult): void {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(result)
+    }
+
+    function stopChild(): void {
+      if (stopping) return
+      stopping = true
+      child.stdin.end()
+
+      termTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGTERM')
+      }, STDIN_GRACE_MS)
+      termTimer.unref()
+
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL')
+      }, STDIN_GRACE_MS + TERM_GRACE_MS)
+      killTimer.unref()
+    }
+
+    function onAbort(): void {
+      stopReason = 'aborted'
+      stopChild()
+    }
+
+    function collect(
+      target: 'stdout' | 'stderr',
+      chunk: string,
+    ): void {
+      outputBytes += Buffer.byteLength(chunk, 'utf8')
+
+      if (target === 'stdout') stdout += chunk
+      else stderr += chunk
+
+      if (outputBytes > MAX_BUFFER_BYTES && !stopReason) {
+        stopReason = 'max_buffer'
+        stopChild()
+      }
+    }
+
+    child.stdin.on('error', () => {})
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      collect('stdout', chunk)
+    })
+    child.stderr.on('data', (chunk: string) => {
+      collect('stderr', chunk)
+    })
+
+    child.on('error', (error) => {
+      finish({
+        code: 'spawn_error',
+        stdout,
+        stderr: stderr || error.message,
+      })
+    })
+
+    child.on('close', (code, closeSignal) => {
+      if (settled) return
+      cleanup()
+
+      if (stopReason === 'aborted') {
+        settled = true
+        reject(abortReason(signal))
+        return
+      }
+
+      if (stopReason === 'timeout') {
+        finish({
+          code: 'timeout',
+          stdout,
+          stderr: stderr ||
+            `Command timed out after ${COMMAND_TIMEOUT_MS}ms`,
+        })
+        return
+      }
+
+      if (stopReason === 'max_buffer') {
+        finish({
+          code: 'max_buffer',
+          stdout,
+          stderr: stderr ||
+            `Command output exceeded ${MAX_BUFFER_BYTES} bytes`,
+        })
+        return
+      }
+
+      finish({
+        code: code ?? closeSignal ?? 'unknown',
+        stdout,
+        stderr,
+      })
+    })
+
+    signal.addEventListener('abort', onAbort, {
+      once: true,
+    })
+  })
+}
+
+export function createNodeEnv(
+  cwd = process.cwd(),
+): ExecutionEnv {
+  const absoluteCwd = path.resolve(cwd)
+  const absolutePath = (filePath: string) =>
+    path.resolve(absoluteCwd, filePath)
+
+  return {
+    cwd: absoluteCwd,
+    absolutePath,
+    readFile: async (filePath, signal) =>
+      await readFile(absolutePath(filePath), {
+        encoding: 'utf8',
+        signal,
+      }),
+
+    writeFile: async (filePath, content, signal) => {
+      await writeFile(absolutePath(filePath), content, {
+        encoding: 'utf8',
+        signal,
+      })
+    },
+
+    listFiles: async (directoryPath, signal) => {
+      signal.throwIfAborted()
+      const entries = await readdir(absolutePath(directoryPath), {
+        withFileTypes: true,
+      })
+      signal.throwIfAborted()
+
+      return entries
+        .map((entry): DirectoryEntry => ({
+          name: entry.name,
+          type: entry.isDirectory()
+            ? 'directory'
+            : entry.isFile()
+              ? 'file'
+              : 'other',
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name))
+    },
+
+    exec: async (command, signal) =>
+      await runChild(absoluteCwd, command, [], true, signal),
+
+    execFile: async (file, args, signal) =>
+      await runChild(absoluteCwd, file, args, false, signal),
+  }
+}
+
+export const nodeEnv = createNodeEnv()
+```
+
+### 为什么从 `exec` 改成 `runChild`？
+
+第 08 章的调用链是 `env.exec → settleCommand → execAsync`，`execFile` 对应的是 `execFileAsync`。
+
+`execAsync` 是 Node `exec` 的 Promise 包装。用法是：
+
+1. 我们把命令交给它。
+2. 等它返回收集好的输出。
+3. `settleCommand` 把结果或错误整理成 `CommandResult`。
+
+上一章已经设好了 30 秒超时和 1 MiB 的 `maxBuffer`。
+
+本章还要决定几件事：
+
+- 收到取消后，先做什么。
+- 要通知哪些进程。
+- 等多久之后改成强制终止。
+- 什么时候才告诉调用方“已经结束”。
+
+所以把这些控制放进我们自己的 `runChild`，输出收集和大小检查也一起由它负责。
+
+Node 的 `exec / execFile` 本身也支持 `signal`、超时和输出限制。这里改用 `spawn`，是为了能直接控制本章需要的进程组和分段停止流程。[Node 子进程 API](https://nodejs.org/api/child_process.html)
+
+工具这边仍然调用 `env.exec` 或 `env.execFile`，只是多传一个 signal 参数。换掉的是 env 内部的实现：
+
+```text
+Bash 工具 → env.exec(command, signal)
+                  → runChild(cwd, command, [], true, signal)
+                      → spawn：通过 shell 执行命令字符串
+
+Grep 工具 → env.execFile(file, args, signal)
+                  → runChild(cwd, file, args, false, signal)
+                      → spawn：直接启动程序并传入参数数组
+
+两条路径共用 runChild 的输出收集、超时、取消和收尾
+                  → 需要停止时调用 stopChild()
+                      → killProcessTree() 发送操作系统信号
+```
+
+`runChild` 和 `killProcessTree` 都是我们自己写的函数：
+
+- `runChild` 管理一次命令从启动到结束的全过程。
+- `killProcessTree` 只负责发送停止信号。
+
+这里的 child 指操作系统的子进程，比如 shell、grep 或者测试程序。
+
+### `spawn` 这段配置具体启动了什么？
+
+```ts
+const child = spawn(file, args, {
+  cwd,
+  shell,
+  detached: process.platform !== 'win32',
+  stdio: ['pipe', 'pipe', 'pipe'],
+})
+```
+
+`spawn` 发起创建进程，并返回一个 `ChildProcess` 对象。
+
+`child` 用来读输出、写输入、监听结束、发送信号。它不是命令的最终结果，也不是一个要 `await` 的 Promise。真正负责把这些事件组合成“一次可以等待的命令执行”的，是外层的 `new Promise`。
+
+| 参数 | 在本章里的含义 |
+|---|---|
+| `file`、`args` | 要运行的命令或程序，以及参数数组 |
+| `cwd` | 子进程的工作目录，与文件工具使用的目录一致 |
+| `shell: true` | 交给 shell 解释命令字符串，允许管道、重定向等 shell 语法 |
+| `shell: false` | 直接启动程序，参数逐项传入；例如 Grep 不需要 shell 解释 |
+| `detached: true`（macOS / Linux） | 让新进程成为独立进程组的组长，为后续向整个组发信号作准备 |
+| `stdio: ['pipe', 'pipe', 'pipe']` | 按 stdin、stdout、stderr 的顺序，为三个通道建立与父进程相连的管道 |
+
+从 agent 这边看，三个通道是：
+
+```text
+agent  ── child.stdin  ──→ 命令：给它输入
+agent  ←─ child.stdout ── 命令：读取正常输出
+agent  ←─ child.stderr ── 命令：读取诊断输出
+```
+
+`pipe` 是进程之间传数据的通道。命令的输出不会因此自动显示在 agent 的终端上，要靠下面的监听回调来读。
+
+`detached` 在这里只用来管理进程组。代码仍然保持输入输出的连接，也会等命令结束。它没有调用 `child.unref()`，所以命令不会变成没人管的后台任务。[Node：detached 与 stdio](https://nodejs.org/api/child_process.html#optionsdetached)
+
+### `child.stdout.on`、`child.stderr.on` 是在监听什么？
+
+是的，它们在监听流的事件。
+
+- 这些 Node 流用 `.on(事件名, 回调)` 注册监听。
+- 前面的 `AbortSignal` 用的是 `.addEventListener(事件名, 回调)`。
+
+两种写法都是先把函数存起来，等事件发生时再调用。
+
+```ts
+child.stdout.setEncoding('utf8')
+child.stderr.setEncoding('utf8')
+
+child.stdout.on('data', (chunk: string) => {
+  collect('stdout', chunk)
+})
+child.stderr.on('data', (chunk: string) => {
+  collect('stderr', chunk)
+})
+```
+
+`setEncoding('utf8')` 让回调收到的是解码好的字符串。
+
+每当有一块输出可以读，流就通过 `'data'` 事件把这块内容交给回调。`chunk` 不保证是完整的一行，也不保证是全部输出。比如 `hello\n` 可能分成 `hel` 和 `lo\n` 两次到达。所以 `collect` 是把内容追加拼接起来，而不是把每一块当成一条日志。[Node：可读流的 data 事件](https://nodejs.org/docs/latest-v22.x/api/stream.html#event-data)
+
+`collect('stdout', chunk)` 的第一个参数，是我们自己传的分类标签，用来决定追加到哪个变量里。`'data'` 才是流的事件名。
+
+正常输出和诊断输出分开存，最后一起放进 `CommandResult`。往 stderr 写东西不一定代表命令失败，有些程序会把进度信息写到这里。
+
+本章还把两个通道的 UTF-8 字节数加到同一个 `outputBytes` 里。字符串的 `.length` 不是字节数，所以这里用 `Buffer.byteLength(chunk, 'utf8')`。
+
+### 最长运行多久，输出能收集多少？
+
+这部分属于子进程的管理策略。下面的数值是本章自己选的，不是 Node 规定的：
+
+| 常量 | 当前值 | 达到条件后做什么 |
+|---|---|---|
+| `COMMAND_TIMEOUT_MS` | 30,000 ms，即 30 秒 | 记为 `timeout`，开始 `stopChild()` |
+| `MAX_BUFFER_BYTES` | 1,048,576 字节，即 1 MiB | 两个输出通道合计超过它时，记为 `max_buffer`，开始 `stopChild()` |
+| `STDIN_GRACE_MS` | 100 ms | 关闭 stdin 后，给程序自行退出的短暂机会 |
+| `TERM_GRACE_MS` | 1,000 ms | 在计划发送 TERM 与 KILL 之间留出清理时间 |
+
+30 秒的意思是“运行到这个时间就开始停止”，不是“Promise 必须在第 30 秒返回”。
+
+停止还要经过宽限期，最后还要等 `'close'` 事件。事件循环忙的时候，定时回调也可能推迟执行。所以这里没有一个严格的、按真实时间算的上限。
+
+1 MiB 也只是开始停止的阈值，原因有两个：
+
+- 当前 `collect` 先追加 chunk，再检查总量。
+- 停止的过程中，还会继续接收输出。
+
+所以最后保留下来的内容，可能超过这个阈值。
+
+旧的 `maxBuffer` 是 Node 分别限制 stdout 和 stderr。本章改成两者加起来超过就停止。不能把它说成和原来完全一样的、严格的内存上限。
+
+### `termTimer`、`killTimer` 为什么要分成两个？
+
+取消、超时、输出太多，这三种情况都会调用 `stopChild()`。
+
+`stopChild()` 只负责启动一次停止流程。`stopping` 标记用来防止后面再调用时，重复设置定时器：
+
+```ts
+if (stopping) return
+stopping = true
+child.stdin.end()
+
+termTimer = setTimeout(() => {
+  killProcessTree(child, 'SIGTERM')
+}, STDIN_GRACE_MS)
+
+killTimer = setTimeout(() => {
+  killProcessTree(child, 'SIGKILL')
+}, STDIN_GRACE_MS + TERM_GRACE_MS)
+```
+
+`termTimer` 和 `killTimer` 存的是 `setTimeout` 返回的定时器句柄。收尾时可以用 `clearTimeout` 取消还没执行的动作。它们不是进程，也不是两个 signal。
+
+下面以 macOS / Linux 为例，从进入 `stopChild` 的那一刻开始计时：
+
+```text
+停止开始       计划在 100 ms 后                 计划在 1100 ms 后
+    │                 │                                │
+关闭 stdin         发送 SIGTERM                     发送 SIGKILL
+    └── 100 ms ───────┘────── 再留 1000 ms ─────────────┘
+```
+
+三步各自的作用是：
+
+1. `stdin.end()`：告诉程序不会再有输入了。在等输入的程序，读到 EOF（输入结束）后可能自己退出。
+2. `SIGTERM`：给程序一个机会，自己处理退出和清理。像 `sleep 60` 这样不依赖输入的程序，需要这一步。
+3. `SIGKILL`：如果程序忽略了 `SIGTERM`，就用它强制终止。
+
+两个定时器是在同一次 `stopChild()` 里先后创建的，都从这一刻开始计时。所以 KILL 的延迟要写成 `100 + 1000`。
+
+如果第二个只写 `TERM_GRACE_MS`，它会在停止开始约 1000 ms 时触发。这样 TERM 和 KILL 之间只隔了 900 ms。
+
+这里是从同一个起点排好的时间表，不是在 TERM 的回调里再等一秒。如果回调被推迟，实际间隔不一定正好是一秒。
+
+100 ms 和 1000 ms 是本章在“停得快”和“留时间清理”之间的取舍。
+
+如果中途就触发了 `'close'`，会执行 `cleanup()`，撤掉还没触发的定时器。所以正常收尾时，不需要三步全部走完。
+
+### 为什么停止进程要区分平台？
+
+外部命令还可能继续启动别的进程。比如 shell 启动 npm，npm 又启动测试程序。只给 shell 发信号，它的子孙进程不会自动收到。
+
+macOS / Linux 上的做法是：把命令放进一个独立的进程组，再向整个组发信号：
+
+```ts
+process.kill(-pid, signal)
+```
+
+这里的 `pid` 是 `spawn` 返回的子进程编号，同时也是新进程组的编号。
+
+前面加负号，表示把这个编号当作进程组。由操作系统把信号发给组里的每个进程，函数自己并没有去遍历进程树。[kill 系统调用](https://man7.org/linux/man-pages/man2/kill.2.html)
+
+Windows 不支持同样的 POSIX 进程组和信号机制，所以当前代码退回到 `child.kill(signal)`，只处理直接的子进程。
+
+- Node 在 Windows 上，把这里用的 TERM 和 KILL 都当成强制终止，没有 POSIX 那种“先让程序自己退出”的阶段。
+- 当前的进程组清理测试也明确跳过了 Windows。
+
+所以不能把这个分支当成“跨平台的整树清理已经做完了”。[Node：subprocess.kill](https://nodejs.org/api/child_process.html#subprocesskillsignal)
+
+注意两个同名的 `signal`：
+
+- `killProcessTree` 里的 `signal: NodeJS.Signals`，是 `'SIGTERM'`、`'SIGKILL'` 这样的操作系统信号名，是发给外部进程的指令。
+- `runChild` 里的 `signal: AbortSignal`，是 JavaScript 的取消对象，用来通知“这次任务该停了”。
+
+其余分支处理发信号时遇到的情况：
+
+- 没有 PID：直接返回。
+- `ESRCH`：目标进程组已经不存在，忽略。
+- 其他错误：改用 `child.kill(signal)` 再试一次。
+
+信号发出去了，不等于进程已经退出，后面还要靠事件来收尾。
+
+这个函数只管还在原进程组里的进程。如果某个子孙进程自己新建了进程组或会话，就不在它的管辖范围内。
+
+### `unref()` 是取消定时器吗？
+
+不是。`timeoutTimer.unref()`、`termTimer.unref()`、`killTimer.unref()` 是在告诉 Node：“不要只为了等这个定时器，就让当前进程一直活着。”
+
+- 如果还有别的事情让事件循环继续运行，定时器照常触发。
+- 如果已经没有别的事情了，Node 可以不等回调执行就退出。
+
+[Node：timeout.unref](https://nodejs.org/api/timers.html#timeoutunref)
+
+```ts
+const timer = setTimeout(() => {
+  console.log('时间到了')
+}, 30_000)
+
+timer.unref() // 不让这个计时器单独阻止 Node 退出
+// clearTimeout(timer) 才是取消这次计时回调
+```
+
+本章里，让父进程继续等待的是子进程句柄和管道，这几个辅助定时器不负责“让父进程活着”。
+
+`unref()` 也不能代替 `cleanup()`。CLI 还在运行时，没清掉的 TERM/KILL 定时器仍然可能触发。所以正常收尾时，必须用 `clearTimeout` 把它们撤掉。
+
+### 为什么收到取消时不立刻 `reject()`？
+
+`reject()` 只结束 JavaScript 这边的 Promise，并不会停掉外部程序。本章的做法分两步：
+
+1. 在 `onAbort()` 里记下原因，启动停止流程。
+2. 在 `'close'` 回调里，才按原因结束等待。
+
+```text
+收到 abort → stopReason = 'aborted' → stopChild()
+  → 关闭输入，安排 TERM / KILL
+  → 子进程结束且标准输入输出通道关闭，触发 close
+  → cleanup() 撤掉定时器和 abort 监听
+  → reject(取消原因)
+  → 工具层生成 TOOL_ABORTED，run 层按取消状态收尾
+```
+
+`'close'` 比单纯的 `'exit'` 多等了一步：等标准输入输出的通道都关闭。这样输出能收集完整。但它不能证明所有子孙进程都已经退出。[Node：close 事件](https://nodejs.org/api/child_process.html#event-close)
+
+几个标记各管一件事：
+
+- `stopReason`：记录停止的原因。
+- `stopping`：防止重复启动停止流程。
+- `settled`：防止重复收尾。
+
+`cleanup()` 只负责清定时器和监听器。真正向进程发信号的是 `killProcessTree()`。
+
+结束时分几种情况：
+
+- 正常退出：走 `finish({ code, stdout, stderr })`。
+- 关闭时原因是超时或输出超限：返回对应的字符串 `code`。
+- 原因是用户取消：调用 `reject()`。
+- 启动出错：走 `'error'` 回调，目前统一记为 `spawn_error`。
+
+Node 的 `'error'` 也可能来自发信号失败。所以这个分类没有区分所有进程管理的错误，不能只看标签就断定一定是启动阶段出的错。
+
+### 把同一个 signal 继续传给工具与 CLI
+
+其余文件只做两件事：把 signal 一路传下去，以及扩展状态。下面列出全部修改点。
+
+`src/tools.ts`：
+
+```ts title="src/tools.ts"
+export type PreparedToolCall = {
+  approval?: ApprovalRequest
+  execute(
+    env: ExecutionEnv,
+    signal: AbortSignal,
+  ): ToolResult | Promise<ToolResult>
+}
+
+export function prepareListFiles(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const directoryPath = stringField(args, 'path')
+
+  return {
+    execute: async (env, signal) => {
+      const entries = await env.listFiles(
+        directoryPath,
+        signal,
+      )
+
+      if (entries.length === 0) {
+        return success(`${directoryPath}: empty directory`)
+      }
+
+      const visible = entries.slice(
+        0,
+        MAX_LIST_FILES_ENTRIES,
+      )
+      const lines = visible.map((entry) =>
+        entry.type === 'directory'
+          ? `${entry.name}/`
+          : entry.name,
+      )
+      const omitted = entries.length - visible.length
+
+      if (omitted > 0) {
+        lines.push(`[${omitted} more entries omitted]`)
+      }
+
+      return success(lines.join('\n'))
+    },
+  }
+}
+
+export function prepareReadFile(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const filePath = stringField(args, 'path')
+
+  return {
+    execute: async (env, signal) =>
+      success(await env.readFile(filePath, signal)),
+  }
+}
+
+export function prepareWriteFile(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const filePath = stringField(args, 'path')
+  const content = stringField(args, 'content')
+
+  return {
+    approval: {
+      scope: { kind: 'path', path: filePath },
+      description: `write ${filePath}`,
+    },
+    execute: async (env, signal) => {
+      await env.writeFile(filePath, content, signal)
+      return success(
+        `wrote ${Buffer.byteLength(content, 'utf8')} bytes to ${filePath}`,
+      )
+    },
+  }
+}
+
+export function prepareEditFile(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const filePath = stringField(args, 'path')
+  const oldString = stringField(args, 'old_string')
+  const newString = stringField(args, 'new_string')
+
+  if (oldString === '') {
+    throw new Error('old_string must not be empty')
+  }
+
+  if (oldString === newString) {
+    throw new Error(
+      'old_string and new_string must be different',
+    )
+  }
+
+  return {
+    approval: {
+      scope: { kind: 'path', path: filePath },
+      description: `edit ${filePath}`,
+    },
+    execute: async (env, signal) => {
+      const content = await env.readFile(filePath, signal)
+      const count = content.split(oldString).length - 1
+
+      if (count === 0) {
+        return failure(
+          'EDIT_TARGET_NOT_FOUND',
+          `old_string was not found in ${filePath}; read the file again`,
+        )
+      }
+
+      if (count > 1) {
+        return failure(
+          'EDIT_TARGET_AMBIGUOUS',
+          `old_string appears ${count} times in ${filePath}; include more surrounding text`,
+        )
+      }
+
+      const next = content.replace(
+        oldString,
+        () => newString,
+      )
+
+      await env.writeFile(filePath, next, signal)
+      return success(`edited ${filePath}`)
+    },
+  }
+}
+
+export function prepareGrep(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const pattern = stringField(args, 'pattern')
+  const searchPath = stringField(args, 'path')
+
+  return {
+    execute: async (env, signal) => {
+      const result = await env.execFile(
+        'grep',
+        [
+          '-RInE',
+          '--exclude-dir=.git',
+          '--exclude-dir=node_modules',
+          '--',
+          pattern,
+          searchPath,
+        ],
+        signal,
+      )
+
+      if (result.code === 0) {
+        return success(
+          result.stdout || result.stderr || 'No matches found.',
+        )
+      }
+
+      if (result.code === 1) {
+        return success(
+          `No matches found for ${JSON.stringify(pattern)} in ${searchPath}.`,
+        )
+      }
+
+      return failure(
+        'GREP_EXECUTION_FAILED',
+        formatCommandResult(
+          result.code,
+          result.stdout,
+          result.stderr,
+        ),
+      )
+    },
+  }
+}
+
+export function prepareBash(
+  input: unknown,
+): PreparedToolCall {
+  const args = asObject(input)
+  const command = stringField(args, 'command')
+
+  return {
+    approval: {
+      scope: { kind: 'bash', command },
+      description: `run ${JSON.stringify(command)}`,
+    },
+    execute: async (env, signal) => {
+      const result = await env.exec(command, signal)
+      const content = formatCommandResult(
+        result.code,
+        result.stdout,
+        result.stderr,
+      )
+
+      return typeof result.code === 'string'
+        ? failure('COMMAND_START_FAILED', content)
+        : success(content)
+    },
+  }
+}
+```
+
+`prepareCurrentTime` 不访问 `ExecutionEnv`，不用改。其余六个函数，用上面的版本整体替换。
+
+`src/permission.ts`：
+
+```ts title="src/permission.ts"
+import type { ExecutionEnv } from './env.js'
+import type {
+  ApprovalRequest,
+  ApprovalScope,
+} from './tools.js'
+
+export type ApprovalChoice =
+  | 'once'
+  | 'session'
+  | 'deny'
+
+export type AskApproval = (
+  request: ApprovalRequest,
+  signal: AbortSignal,
+) => Promise<ApprovalChoice>
+
+export function approvalKey(
+  scope: ApprovalScope,
+  env: ExecutionEnv,
+): string {
+  switch (scope.kind) {
+    case 'path':
+      return JSON.stringify(['path', env.absolutePath(scope.path)])
+    case 'bash':
+      return JSON.stringify(['bash', env.cwd, scope.command])
+    case 'mcp':
+      return JSON.stringify(['mcp', scope.server, scope.tool])
+  }
+}
+
+export async function checkApproval(
+  request: ApprovalRequest,
+  env: ExecutionEnv,
+  signal: AbortSignal,
+  allowedForSession: Set<string>,
+  ask: AskApproval,
+): Promise<boolean> {
+  signal.throwIfAborted()
+
+  const key = approvalKey(request.scope, env)
+  if (allowedForSession.has(key)) {
+    return true
+  }
+
+  const choice = await ask(request, signal)
+  signal.throwIfAborted()
+
+  if (choice === 'deny') {
+    return false
+  }
+
+  if (choice === 'session') {
+    allowedForSession.add(key)
+  }
+
+  return true
+}
+```
+
+`src/agent.ts`：
+
+```ts title="src/agent.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import type { ExecutionEnv } from './env.js'
+import type {
+  CallModel,
+  ModelRetry,
+} from './model.js'
+import type {
+  ApprovalRequest,
+  Tool,
+  ToolResult,
+} from './tools.js'
+import type { AgentError } from './errors.js'
+
+export type Usage = {
+  inputTokens: number
+  outputTokens: number
+}
+
+export type RunOutcome =
+  | { reason: 'done' }
+  | { reason: 'max_turns' }
+  | { reason: 'aborted' }
+  | { reason: 'failed'; error: AgentError }
+
+export type RunResult = {
+  messages: Anthropic.MessageParam[]
+  usageDelta: Usage
+} & RunOutcome
+
+export type AgentEvent =
+  | { type: 'text_delta'; text: string }
+  | {
+      type: 'tool_start'
+      id: string
+      name: string
+      input: unknown
+    }
+  | {
+      type: 'tool_end'
+      id: string
+      name: string
+      result: ToolResult
+    }
+  | ({ type: 'model_retry' } & ModelRetry)
+  | {
+      type: 'run_end'
+      usageDelta: Usage
+    } & RunOutcome
+
+export type ToolCallContext = Readonly<{
+  id: string
+  name: string
+  input: unknown
+  approval?: ApprovalRequest
+}>
+
+export type BeforeToolCallResult =
+  | { action: 'continue' }
+  | { action: 'block'; reason: string }
+
+export type BeforeToolCall = (
+  context: ToolCallContext,
+  signal: AbortSignal,
+) => Promise<BeforeToolCallResult>
+
+type RunAgentOptions = {
+  messages: Anthropic.MessageParam[]
+  system: string
+  callModel: CallModel
+  tools: Tool[]
+  env: ExecutionEnv
+  signal: AbortSignal
+  maxTurns?: number
+  onEvent?(event: AgentEvent): void
+  beforeToolCall?: BeforeToolCall
+}
+
+function addUsage(
+  total: Usage,
+  inputTokens: number,
+  outputTokens: number,
+): void {
+  total.inputTokens += inputTokens
+  total.outputTokens += outputTokens
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error
+    ? error.message
+    : String(error)
+}
+
+function errorResult(
+  code: string,
+  message: string,
+): ToolResult {
+  return {
+    content: message,
+    isError: true,
+    error: { code, message },
+  }
+}
+
+async function executeToolCall(
+  toolUse: Anthropic.ToolUseBlockParam,
+  opts: RunAgentOptions,
+): Promise<ToolResult> {
+  if (opts.signal.aborted) {
+    return errorResult(
+      'TOOL_ABORTED',
+      'Tool call skipped because the run was cancelled.',
+    )
+  }
+
+  try {
+    const tool = opts.tools.find(
+      (candidate) =>
+        candidate.definition.name === toolUse.name,
+    )
+
+    if (!tool) {
+      return errorResult(
+        'UNKNOWN_TOOL',
+        `Unknown tool: ${toolUse.name}`,
+      )
+    }
+
+    const prepared = tool.prepare(toolUse.input)
+    const context: ToolCallContext = Object.freeze({
+      id: toolUse.id,
+      name: toolUse.name,
+      input: structuredClone(toolUse.input),
+      ...(prepared.approval
+        ? {
+            approval: Object.freeze({
+              ...prepared.approval,
+            }),
+          }
+        : {}),
+    })
+
+    if (!opts.beforeToolCall) {
+      if (prepared.approval) {
+        return errorResult(
+          'APPROVAL_UNAVAILABLE',
+          `Permission denied: no beforeToolCall hook is available for ${toolUse.name}.`,
+        )
+      }
+    } else {
+      const decision = await opts.beforeToolCall(
+        context,
+        opts.signal,
+      )
+      if (decision.action === 'block') {
+        return errorResult('TOOL_BLOCKED', decision.reason)
+      }
+    }
+
+    opts.signal.throwIfAborted()
+    return await prepared.execute(opts.env, opts.signal)
+  } catch (error) {
+    if (opts.signal.aborted) {
+      return errorResult(
+        'TOOL_ABORTED',
+        'Tool execution was cancelled.',
+      )
+    }
+
+    return errorResult('TOOL_CALL_FAILED', errorMessage(error))
+  }
+}
+
+export async function runAgent(
+  opts: RunAgentOptions,
+): Promise<RunResult> {
+  const messages = [...opts.messages]
+  const usageDelta: Usage = {
+    inputTokens: 0,
+    outputTokens: 0,
+  }
+  const definitions = opts.tools.map(
+    (tool) => tool.definition,
+  )
+  const maxTurns = opts.maxTurns ?? 12
+
+  const finish = (outcome: RunOutcome): RunResult => {
+    const result: RunResult = {
+      messages,
+      usageDelta,
+      ...outcome,
+    }
+
+    opts.onEvent?.({
+      type: 'run_end',
+      usageDelta: { ...usageDelta },
+      ...outcome,
+    })
+
+    return result
+  }
+
+  try {
+    for (let turn = 1; turn <= maxTurns; turn += 1) {
+      opts.signal.throwIfAborted()
+
+      const message = await opts.callModel({
+        messages,
+        tools: definitions,
+        system: opts.system,
+        signal: opts.signal,
+        onTextDelta: (text) => {
+          opts.onEvent?.({ type: 'text_delta', text })
+        },
+        onRetry: (retry) => {
+          opts.onEvent?.({
+            type: 'model_retry',
+            ...retry,
+          })
+        },
+      })
+
+      addUsage(
+        usageDelta,
+        message.usage.input_tokens,
+        message.usage.output_tokens,
+      )
+
+      if (message.stop_reason === 'end_turn') {
+        messages.push({
+          role: 'assistant',
+          content: message.content,
+        })
+        return finish({ reason: 'done' })
+      }
+
+      if (message.stop_reason !== 'tool_use') {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'UNEXPECTED_STOP_REASON',
+            message: `Unexpected stop reason: ${message.stop_reason}`,
+          },
+        })
+      }
+
+      const toolUses = message.content.filter(
+        (block): block is Anthropic.ToolUseBlockParam =>
+          block.type === 'tool_use',
+      )
+
+      if (toolUses.length === 0) {
+        return finish({
+          reason: 'failed',
+          error: {
+            code: 'MISSING_TOOL_USE',
+            message: 'stop_reason is tool_use but no tool_use block was found',
+          },
+        })
+      }
+
+      const toolResults: Anthropic.ToolResultBlockParam[] = []
+
+      for (const toolUse of toolUses) {
+        opts.onEvent?.({
+          type: 'tool_start',
+          id: toolUse.id,
+          name: toolUse.name,
+          input: toolUse.input,
+        })
+
+        const result = await executeToolCall(
+          toolUse,
+          opts,
+        )
+
+        opts.onEvent?.({
+          type: 'tool_end',
+          id: toolUse.id,
+          name: toolUse.name,
+          result,
+        })
+
+        toolResults.push({
+          type: 'tool_result',
+          tool_use_id: toolUse.id,
+          content: result.content,
+          ...(result.isError
+            ? { is_error: true }
+            : {}),
+        })
+      }
+
+      messages.push(
+        {
+          role: 'assistant',
+          content: message.content,
+        },
+        {
+          role: 'user',
+          content: toolResults,
+        },
+      )
+
+      if (opts.signal.aborted) {
+        return finish({ reason: 'aborted' })
+      }
+    }
+
+    return finish({ reason: 'max_turns' })
+  } catch (error) {
+    if (opts.signal.aborted) {
+      return finish({ reason: 'aborted' })
+    }
+
+    return finish({
+      reason: 'failed',
+      error: {
+        code: 'RUN_FAILED',
+        message: errorMessage(error),
+      },
+    })
+  }
+}
+```
+
+工具调用还是先暂存结果，再一起提交成对的 messages。但取消的时候，不再把整批已经执行过的结果抹掉。具体是：
+
+1. 正在执行的那个调用，得到 `TOOL_ABORTED`。
+2. 同一批里还没开始的调用，得到 `skipped` 错误结果。
+3. assistant 消息和所有 tool_result 一次性提交。
+4. run 以 `aborted` 结束。
+
+这样做的好处是：以后加了 Todo，如果同一批前半段的调用成功了，draft 的变化和模型看到的结果仍然一致。
+
+已经发生的外部副作用没法回滚，必须如实记在工程账本里。
+
+`src/system.ts` 给读取环境信息加一个可选的 signal，旧的调用方式照样能用：
+
+```ts title="src/system.ts"
+const NEVER_ABORTED = new AbortController().signal
+
+async function readProjectInstructions(
+  env: ExecutionEnv,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const instructionsPath = path.join(
+    cwd,
+    PROJECT_INSTRUCTIONS_FILE,
+  )
+
+  try {
+    const content = await env.readFile(
+      instructionsPath,
+      signal,
+    )
+    return boundProjectInstructions(content)
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') {
+      return undefined
+    }
+
+    throw error
+  }
+}
+
+async function readGitStatus(
+  env: ExecutionEnv,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<string> {
+  const result = await env.execFile(
+    'git',
+    [
+      '-C',
+      cwd,
+      'status',
+      '--short',
+      '--branch',
+    ],
+    signal,
+  )
+
+  if (result.code !== 0) {
+    return 'Not a Git repository or Git status is unavailable.'
+  }
+
+  const status = result.stdout.trim()
+
+  return status
+    ? boundGitStatus(status)
+    : 'Git status is clean.'
+}
+
+export async function buildSystemPrompt(
+  env: ExecutionEnv,
+  runtime: RuntimeInfo = readRuntimeInfo(),
+  signal: AbortSignal = NEVER_ABORTED,
+): Promise<string> {
+  const [projectInstructions, gitStatus] = await Promise.all([
+    readProjectInstructions(env, runtime.cwd, signal),
+    readGitStatus(env, runtime.cwd, signal),
+  ])
+
+  const sections = [BASE_INSTRUCTIONS]
+
+  if (projectInstructions) {
+    sections.push(
+      `# Project instructions (${PROJECT_INSTRUCTIONS_FILE})\n${projectInstructions}`,
+    )
+  } else {
+    sections.push(
+      `# Project instructions\nNo ${PROJECT_INSTRUCTIONS_FILE} file was found in the current working directory.`,
+    )
+  }
+
+  sections.push(`# Runtime environment
+Current working directory: ${runtime.cwd}
+Platform: ${runtime.platform}
+Shell: ${runtime.shell}
+Local time: ${runtime.localTime}
+
+Git status:
+${gitStatus}`)
+
+  return sections.join('\n\n')
+}
+```
+
+最后替换 `src/cli.ts`：
+
+```ts title="src/cli.ts"
+import Anthropic from '@anthropic-ai/sdk'
+import readline from 'node:readline/promises'
+import {
+  runAgent,
+  type AgentEvent,
+  type BeforeToolCall,
+} from './agent.js'
+import { nodeEnv } from './env.js'
+import {
+  callModelAnthropic,
+  type ModelRequest,
+  type ModelResponse,
+} from './model.js'
+import {
+  checkApproval,
+  type ApprovalChoice,
+} from './permission.js'
+import { callModelWithRetry } from './retry.js'
+import { buildSystemPrompt } from './system.js'
+import {
+  tools,
+  type ApprovalRequest,
+} from './tools.js'
+
+if (!process.env.ANTHROPIC_API_KEY) {
+  console.error('Please set ANTHROPIC_API_KEY')
+  process.exit(1)
+}
+
+const rl = readline.createInterface({
+  input: process.stdin,
+  output: process.stdout,
+})
+let messages: Anthropic.MessageParam[] = []
+let activeController: AbortController | undefined
+
+async function callModel(
+  request: ModelRequest,
+): Promise<ModelResponse> {
+  return await callModelWithRetry(
+    callModelAnthropic,
+    request,
+  )
+}
+
+function renderEvent(event: AgentEvent): void {
+  switch (event.type) {
+    case 'text_delta':
+      process.stdout.write(event.text)
+      return
+    case 'tool_start':
+      console.log(
+        `\ntool_use> ${event.name}: ${JSON.stringify(event.input)}`,
+      )
+      return
+    case 'tool_end':
+      console.log(
+        `${event.result.isError ? 'tool_error' : 'tool_result'}> ${event.result.content}`,
+      )
+      return
+    case 'model_retry':
+      console.log(
+        `\nretry> attempt ${event.attempt} in ${event.delayMs}ms: ${event.error}`,
+      )
+      return
+    case 'run_end':
+      console.log(
+        `\n  · ${event.usageDelta.inputTokens} in / ${event.usageDelta.outputTokens} out · ${event.reason}`,
+      )
+      if (event.reason === 'failed') {
+        console.log(`error> [${event.error.code}] ${event.error.message}`)
+      }
+  }
+}
+
+const allowedForSession = new Set<string>()
+
+async function askApproval(
+  request: ApprovalRequest,
+  signal: AbortSignal,
+): Promise<ApprovalChoice> {
+  const answer = (
+    await rl.question(
+      `Allow ${request.description}? [y]es / [a]lways / [N]o: `,
+      { signal },
+    )
+  ).trim().toLowerCase()
+
+  if (answer === 'y' || answer === 'yes') {
+    return 'once'
+  }
+  if (answer === 'a' || answer === 'always') {
+    return 'session'
+  }
+  return 'deny'
+}
+
+const beforeToolCall: BeforeToolCall = async (
+  context,
+  signal,
+) => {
+  if (!context.approval) {
+    return { action: 'continue' }
+  }
+
+  const allowed = await checkApproval(
+    context.approval,
+    nodeEnv,
+    signal,
+    allowedForSession,
+    askApproval,
+  )
+
+  return allowed
+    ? { action: 'continue' }
+    : {
+        action: 'block',
+        reason: `User denied permission for ${context.approval.description}. Do not repeat the same tool call; explain the constraint and choose a safer alternative.`,
+      }
+}
+
+function onInterrupt(): void {
+  if (activeController && !activeController.signal.aborted) {
+    activeController.abort()
+    console.log('\nCancelling current run...')
+    return
+  }
+
+  rl.close()
+  process.exit(130)
+}
+
+// 交互式终端里 readline 开着 raw mode，Ctrl+C 不会被翻译成 SIGINT
+// 信号，只有注册了 rl 的监听器，readline 才会转发而不是关掉自己。
+// 非终端输入（管道、CI）没有 raw mode，仍然走 process 的信号。
+process.on('SIGINT', onInterrupt)
+rl.on('SIGINT', onInterrupt)
+
+console.log(
+  'model: claude-haiku-4-5 (input /exit to exit)',
+)
+
+while (true) {
+  const line = (await rl.question('you> ')).trim()
+  if (line === '/exit') break
+  if (line === '') continue
+
+  const controller = new AbortController()
+  activeController = controller
+
+  try {
+    const system = await buildSystemPrompt(
+      nodeEnv,
+      undefined,
+      controller.signal,
+    )
+    const input = [
+      ...messages,
+      { role: 'user' as const, content: line },
+    ]
+
+    const result = await runAgent({
+      messages: input,
+      system,
+      callModel,
+      tools,
+      env: nodeEnv,
+      signal: controller.signal,
+      onEvent: renderEvent,
+      beforeToolCall,
+    })
+
+    messages = result.messages
+  } finally {
+    activeController = undefined
+  }
+}
+
+rl.close()
+```
+
+最后修改前两章测试里的调用。`src/agent.test.ts` 里的三个 `runAgent` 调用，和 `src/permission.test.ts` 里的四个调用，都加上各自独立的 signal：
+
+```ts title="src/agent.test.ts, src/permission.test.ts"
+signal: new AbortController().signal,
+```
+
+`src/permission.test.ts` 里 session approval 的用例，也要按新的函数签名传 signal：
+
+```ts title="src/permission.test.ts"
+const signal = new AbortController().signal
+
+await handler({
+  scope: { kind: 'bash', command: 'npm test' },
+  description: 'run npm test',
+}, signal)
+
+await handler({
+  scope: { kind: 'bash', command: 'npm test' },
+  description: 'run npm test',
+}, signal)
+
+await handler({
+  scope: { kind: 'bash', command: 'npm publish' },
+  description: 'run npm publish',
+}, signal)
+```
+
+fake `ExecutionEnv` 的方法可以忽略新加的参数，所以旧的 fake 不用为了 signal 加没意义的分支。`system.test.ts` 继续用 `buildSystemPrompt` 默认的 signal。
+
+## 自动化测试与真实故障注入
+
+重试测试用假的时钟和假的 sleep。必须覆盖三种情况：`Retry-After`、输出过部分文本后不重试、等待可以被取消。
+
+```ts title="src/retry.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type {
+  CallModel,
+  ModelRequest,
+  ModelResponse,
+  ModelRetry,
+} from './model.js'
+import {
+  abortableSleep,
+  callModelWithRetry,
+} from './retry.js'
+
+const RESPONSE: ModelResponse = {
+  content: [{ type: 'text', text: 'ok' }],
+  stop_reason: 'end_turn',
+  usage: { input_tokens: 1, output_tokens: 1 },
+}
+
+function request(
+  onRetry?: (retry: ModelRetry) => void,
+): ModelRequest {
+  return {
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [],
+    system: 'test',
+    signal: new AbortController().signal,
+    onTextDelta: () => {},
+    onRetry,
+  }
+}
+
+function rateLimitError(retryAfter = '2'): Error {
+  return Object.assign(
+    new Error('rate limited'),
+    {
+      status: 429,
+      headers: new Headers({
+        'retry-after': retryAfter,
+      }),
+    },
+  )
+}
+
+test('retries a 429 before the first delta using Retry-After', async () => {
+  let calls = 0
+  const delays: number[] = []
+  const notices: ModelRetry[] = []
+  const base: CallModel = async () => {
+    calls += 1
+    if (calls === 1) throw rateLimitError()
+    return RESPONSE
+  }
+  const result = await callModelWithRetry(
+    base,
+    request((notice) => notices.push(notice)),
+    {
+      sleep: async (delayMs) => {
+        delays.push(delayMs)
+      },
+    },
+  )
+
+  assert.equal(result, RESPONSE)
+  assert.equal(calls, 2)
+  assert.deepEqual(delays, [2_000])
+  assert.deepEqual(
+    notices.map((notice) => notice.attempt),
+    [1],
+  )
+})
+
+test('falls back to local backoff when Retry-After is excessive', async () => {
+  let calls = 0
+  const delays: number[] = []
+  const base: CallModel = async () => {
+    calls += 1
+    if (calls === 1) throw rateLimitError('3600')
+    return RESPONSE
+  }
+
+  await callModelWithRetry(base, request(), {
+    random: () => 0,
+    sleep: async (delayMs) => delays.push(delayMs),
+  })
+
+  assert.deepEqual(delays, [375])
+})
+
+test('does not retry after a text delta has been emitted', async () => {
+  let calls = 0
+  let sleeps = 0
+  const deltas: string[] = []
+  const base: CallModel = async (request) => {
+    calls += 1
+    request.onTextDelta('partial')
+    throw rateLimitError()
+  }
+  const modelRequest = request()
+  modelRequest.onTextDelta = (delta) => deltas.push(delta)
+
+  await assert.rejects(
+    callModelWithRetry(base, modelRequest, {
+      sleep: async () => {
+        sleeps += 1
+      },
+    }),
+    /rate limited/,
+  )
+
+  assert.equal(calls, 1)
+  assert.equal(sleeps, 0)
+  assert.deepEqual(deltas, ['partial'])
+})
+
+test('retry backoff sleep is abortable', async () => {
+  const controller = new AbortController()
+  const sleeping = abortableSleep(
+    60_000,
+    controller.signal,
+  )
+
+  controller.abort(new Error('cancelled'))
+
+  await assert.rejects(sleeping, /cancelled/)
+})
+```
+
+取消测试不能只 mock `env.exec`。在 macOS/Linux 上的做法是：
+
+1. 启动一个真实的 shell，再由它启动一个 `sleep` 子进程。
+2. 记下两层进程的 PID。
+3. 取消之后，反复检查，确认两个进程都已经不存在。
+
+```ts title="src/abort.test.ts"
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  mkdtemp,
+  readFile,
+  rm,
+} from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { runAgent } from './agent.js'
+import {
+  nodeEnv,
+  type ExecutionEnv,
+} from './env.js'
+import type { CallModel } from './model.js'
+import { tools } from './tools.js'
+
+async function waitForFile(
+  filePath: string,
+): Promise<string> {
+  const deadline = Date.now() + 2_000
+
+  while (Date.now() < deadline) {
+    try {
+      return (await readFile(filePath, 'utf8')).trim()
+    } catch {
+      await new Promise((resolve) =>
+        setTimeout(resolve, 10),
+      )
+    }
+  }
+
+  throw new Error(`Timed out waiting for ${filePath}`)
+}
+
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    const code =
+      error !== null &&
+      typeof error === 'object' &&
+      'code' in error
+        ? error.code
+        : undefined
+    return code === 'EPERM'
+  }
+}
+
+async function waitForExit(pid: number): Promise<void> {
+  const deadline = Date.now() + 2_000
+
+  while (Date.now() < deadline) {
+    if (!processExists(pid)) return
+    await new Promise((resolve) =>
+      setTimeout(resolve, 20),
+    )
+  }
+
+  assert.fail(`process ${pid} is still alive`)
+}
+
+test(
+  'aborting a shell command removes its child process group',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const directory = await mkdtemp(
+      path.join(os.tmpdir(), 'byoaa-abort-'),
+    )
+    const shellPidFile = path.join(directory, 'shell.pid')
+    const childPidFile = path.join(directory, 'child.pid')
+    const controller = new AbortController()
+    const command = [
+      `echo $$ > ${JSON.stringify(shellPidFile)}`,
+      'sleep 60 &',
+      `echo $! > ${JSON.stringify(childPidFile)}`,
+      'wait',
+    ].join('\n')
+
+    try {
+      const running = nodeEnv.exec(
+        command,
+        controller.signal,
+      )
+      const shellPid = Number(
+        await waitForFile(shellPidFile),
+      )
+      const childPid = Number(
+        await waitForFile(childPidFile),
+      )
+
+      controller.abort(new Error('cancelled'))
+
+      await assert.rejects(running, /cancelled/)
+      await Promise.all([
+        waitForExit(shellPid),
+        waitForExit(childPid),
+      ])
+    } finally {
+      await rm(directory, {
+        recursive: true,
+        force: true,
+      })
+    }
+  },
+)
+
+function abortingEnv(): ExecutionEnv {
+  return {
+    cwd: '/workspace',
+    absolutePath: (filePath) => `/workspace/${filePath}`,
+    readFile: async () => '',
+    writeFile: async () => {},
+    listFiles: async () => [],
+    exec: async (_command, signal) =>
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => reject(signal.reason),
+          { once: true },
+        )
+      }),
+    execFile: async () => ({
+      code: 0,
+      stdout: '',
+      stderr: '',
+    }),
+  }
+}
+
+test('an aborted run keeps messages paired and a later run can continue', async () => {
+  const controller = new AbortController()
+  const toolCall: CallModel = async () => ({
+    content: [{
+      type: 'tool_use',
+      id: 'toolu_sleep',
+      name: 'bash',
+      input: { command: 'sleep 60' },
+    }],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 1, output_tokens: 1 },
+  })
+  const input = [{
+    role: 'user' as const,
+    content: 'wait',
+  }]
+  const running = runAgent({
+    messages: input,
+    system: 'test',
+    callModel: toolCall,
+    tools,
+    env: abortingEnv(),
+    signal: controller.signal,
+    beforeToolCall: async () => ({ action: 'continue' }),
+  })
+
+  setTimeout(() => {
+    controller.abort(new Error('cancelled'))
+  }, 10)
+
+  const aborted = await running
+
+  assert.equal(aborted.reason, 'aborted')
+  assert.equal(aborted.messages.length, 3)
+  assert.equal(aborted.messages[1]?.role, 'assistant')
+  assert.equal(aborted.messages[2]?.role, 'user')
+  assert.match(
+    JSON.stringify(aborted.messages[2]),
+    /TOOL_ABORTED|Tool execution was cancelled/,
+  )
+
+  const continued = await runAgent({
+    messages: aborted.messages,
+    system: 'test',
+    callModel: async () => ({
+      content: [{ type: 'text', text: 'continued' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }),
+    tools,
+    env: abortingEnv(),
+    signal: new AbortController().signal,
+  })
+  assert.equal(continued.reason, 'done')
+})
+```
+
+验收命令：
+
+```bash
+npm test
+npm run typecheck
+npm run dev
+```
+
+真实 CLI 的验收步骤：
+
+1. 输入一个会执行 `sleep 60` 的任务。
+2. 允许执行，然后按 Ctrl+C。
+3. 检查 shell 和 `sleep` 都已经消失。
+4. 再输入一个普通问题。
+
+通过的标准是：同一个进程能继续回答问题，而不是整个 CLI 崩溃后重启。
+
+### 本 Part 的测试分层
+
+系统里有不确定的部分，不代表只能靠随机的 E2E 测试（端到端测试）。本 Part 把三种不确定性放在不同的层来验证：
+
+- 模型的不确定性：传入写好脚本的 `CallModel`。工具调用、被拒绝后换计划、流中断，都变成固定的 fixture（测试用的固定数据）。
+- 时间的不确定性：传入 `sleep`、`random` 和 `now`，几毫秒就能验证退避逻辑，测试不用真的等。
+- 操作系统的行为：子进程树能不能清干净，mock 证明不了。必须启动真实的 shell，记下两层 PID，再确认它们真的退出了。
+
+原则是：能在边界里变成确定的，就用 fake；声称依赖操作系统真实行为的，就在那个衔接处做端到端测试。
+
+同样叫“支持取消”，保证的程度可能不一样：
+
+- `readFile` 接收 signal，运行到一半也能停。
+- `readdir` 没有 signal 参数，只能在调用前后检查，只能做到在边界处取消。
+
+## 已验证的边界
+
+- **SDK 内建重试与自定义重试相乘**。client 显式 `maxRetries: 0`；只有 `callModelWithRetry` 负责策略。
+- **429 忽略服务端等待建议**。解析 `retry-after-ms`、秒数或 HTTP 日期。
+- **流出半句后重试造成重复**。第一个 text delta 后禁止重试。
+
+到这里，agent 已经能报告过程、请求授权，并在故障或取消后停下来。下一章开始记录每次模型调用的用量和上下文大小。
+
+## 重试与取消的边界
+
+### SDK 重试的是什么，为什么设 `maxRetries: 0`？
+
+这里的 SDK 重试，是把 Messages API 的 HTTP 请求重新发一次。
+
+比如客户端发出请求后，遇到连接故障或可以重试的 HTTP 错误，SDK 会等一会儿，再重新发送。它不会替我们执行本地工具，也不会从头运行 `runAgent`。
+
+本项目用的 Anthropic SDK 0.117.1，默认 `maxRetries: 2`。意思是第一次请求之外，最多再试两次，一共三次 HTTP 请求。
+
+设成 `0` 以后，请求失败就直接交给调用方处理。本章用 `callModelWithRetry`，让重试次数、取消、可见文本和等待时间都由同一层来管。
+
+如果两层都允许重试两次，在每次都遇到可重试错误的情况下，最多会变成 `3 × 3 = 9` 次 HTTP 请求。
+
+关闭 SDK 的重试，并不会让外层的调用自动变成幂等的。
+
+比如服务端已经处理了请求，响应却在返回的路上丢了。客户端没法知道第一次有没有成功。再发一次，可能重新生成答案，也会多花 token。
+
+不管是收到了错误响应，还是连接中断，都不能只凭“客户端报错了”，就断定服务端没处理过这个请求。本章没有服务端去重，也不保证只计费一次。
+
+本章接受的边界是：当前这次模型请求还没输出 text delta，也还没执行它提出的工具，失败后就可以有限次数地重试。
+
+之前几轮已经完成的工具不受影响，因为重试只包住当前这一次 `callModel`。
+
+代价是可能多生成一次模型回答。换来的是：不会重复显示文本，也不会重复产生工具的副作用。
+
+### 无副作用、幂等、可重放和审批有什么关系？
+
+| 概念 | 在问什么 | 本章的例子 |
+|---|---|---|
+| side-effect-free | 操作会不会改变我们关心的外部状态？ | read/list/grep 通常不修改文件，但两次读到的内容可以不同 |
+| idempotent | 相同操作重复执行，最终状态是否与执行一次相同？ | 不考虑并发修改和文件元数据时，把文件覆盖为同一内容具有狭义幂等性，但仍需要审批 |
+| replay-safe | 上一次结果不明确时，能否接受再执行一次？ | `edit_file` 的旧文本可能已被替换，Bash 可能追加、发布或调用外部服务，不能默认重放 |
+
+审批回答的是“允许执行吗”，重试回答的是“失败后能再执行一次吗”。一个 `safe: boolean` 没法同时表示这两件事。
+
+本实现没有“权限自动重试”。审批结果对后面的影响如下：
+
+| 结果 | 当前调用 | 模型后来又提出调用时 |
+|---|---|---|
+| `once` | 放行一次 | 按权限规则重新判断；没有 session 授权时重新询问 |
+| `session` | 放行，并记住 scope 对应的 key | key 命中时免去询问，但工具仍会再次执行 |
+| `deny` | 返回 `TOOL_BLOCKED`，不执行 | 拒绝未被缓存；再次提出时仍会询问 |
+| 审批等待中 Ctrl+C | 取消当前 run，不执行待审批工具 | 不自动恢复；下一次用户 prompt 使用新的 signal |
+
+这里的 key 表示授权的范围，不是一次完整调用的指纹：
+
+- 文件的 scope 只包含绝对路径。
+- Bash 的 scope 包含 cwd 和完整的命令字符串。
+
+所以 session 授权既不是按参数去重，也不是缓存执行结果。
+
+拒绝后返回的 “Do not repeat…”，是给模型的行为提示，不能保证模型绝对不会再提出同样的调用。现有代码没有缓存拒绝结果，`maxTurns` 只给整个循环设了上限。
+
+runtime 不会自动重新执行失败的工具。模型读到错误后，可以再提出一次工具调用，但那是一个新的 `tool_use`，仍然要走权限规则。
+
+如果上一次调用的结果不明确，再批准一次，也消除不了第一次可能已经产生的副作用。
+
+审批是一个一个排队处理的，这能防止多个询问同时抢终端输入，但不能防止重复执行。操作去重、服务端幂等键这些能力，不在本章范围内。
+
+### `callModelWithRetry` 的参数怎样流动？
+
+先看调用的地方：
+
+```ts
+await callModelWithRetry(callModelAnthropic, request)
+```
+
+这一行会马上执行一次带重试的模型调用。三个参数分别是：底层的模型函数、这次的请求、可选的策略。中间没有“先生成一个函数、以后再调用”的步骤。
+
+`runAgent` 的接口仍然要求传一个 `CallModel`。CLI 用一个普通的具名函数把两边接起来：
+
+```ts
+async function callModel(request: ModelRequest): Promise<ModelResponse> {
+  return await callModelWithRetry(callModelAnthropic, request)
+}
+```
+
+`callModel` 只负责让接口对得上，不保存任何状态。
+
+重试了几次、有没有输出过文本，这些状态都是在每次调用 `callModelWithRetry` 时新建的，调用结束后就没了。
+
+```text
+调用 callModelWithRetry
+  → 调用原始模型函数
+    → 成功：返回结果
+    → 失败：检查取消、文本输出、次数和错误类型
+      → 不允许重试：抛错退出
+      → 允许重试：增加计数 → 算等待时间 → 通知 → 等待
+        → 下一轮 while 再次调用原始模型函数
+```
+
+- `retries` 放在 `while` 外面：每次调用 `callModelWithRetry` 时创建一次，用来累计这次调用重试了几次。
+- `sawDelta` 放在 `while` 里面：每次尝试都重新设成 `false`。
+- 默认的 `policy = {}`：调用方可以不传策略对象。
+
+### `sawDelta` 谁写入、谁消费，为什么放在回调里？
+
+`sawDelta` 表示这次尝试有没有输出过文本片段。
+
+SDK 不认识这个变量，它是我们重试层自己的状态。它也不依赖 SDK 的具体类型，只依赖 `CallModel` 会按约定调用 `onTextDelta` 回调。
+
+```ts
+let sawDelta = false
+
+try {
+  return await callModel({
+    ...request,
+    onTextDelta: (delta) => {
+      sawDelta = true
+      request.onTextDelta(delta)
+    },
+  })
+} catch (error) {
+  // 完整代码还检查取消、次数和错误类型
+  if (sawDelta) throw error
+}
+```
+
+`...request` 先把原请求的字段复制过来，后面的 `onTextDelta` 再覆盖同名字段。所以 `model.ts` 收到的是包装过的回调。
+
+回调里面的 `request` 仍然指向外层的原请求。所以最后一行调用的是原来的回调，把文本继续传给界面，不会自己调用自己。
+
+实际的调用链是：
+
+```text
+SDK 触发 stream 的 text 事件，参数是 delta
+  → model.ts 调用收到的 request.onTextDelta(delta)
+  → retry.ts 的包装回调把 sawDelta 改为 true
+  → 包装回调调用原来的 onTextDelta(delta)
+  → agent 发出 text_delta 事件
+  → CLI 显示文本
+```
+
+- 写 `sawDelta` 的，是文本回调。
+- 读 `sawDelta` 的，是 `callModelWithRetry` 的 `catch`。
+- SDK 和 CLI 都不读它。
+- 请求成功时直接返回，不用检查这个标记。
+
+变量声明在回调外面、赋值写在回调里面，是为了一收到文本就马上记下来。另外两种写法都不行：
+
+- 如果等 `await callModel(...)` 返回后再赋值：遇到“先输出半句、再断线”的请求，会直接跳进 `catch`，根本走不到赋值那一行。
+- 如果在请求前就设成 `true`：又会把还没输出任何文本的重试也拦住。
+
+它只说明出现过文本回调，不能证明服务端有没有处理过请求，也不记录工具的执行状态。
+
+本章在完整的模型响应返回之后才执行工具。所以工具的副作用靠调用顺序来隔开，文本有没有显示过靠 `sawDelta` 判断。
+
+### `isRetryable` 决定了什么？
+
+它把错误分成两类：适合有限重试的，和不适合的。
+
+- 用户取消的错误：返回 `false`。
+- 连接错误：返回 `true`。
+- 408、409、429 和 5xx：返回 `true`。
+- 其他错误：默认返回 `false`。比如 400 参数错误、401 认证错误，原样再发一次通常解决不了。
+
+返回 `true`，也不代表马上就重试。调用方还会检查其他条件：
+
+```ts
+if (
+  request.signal.aborted ||
+  sawDelta ||
+  retries >= maxRetries ||
+  !isRetryable(error)
+) {
+  throw error
+}
+```
+
+四个条件里只要有一个成立，就不再重试。就算错误是 429，只要已经输出过文本，或者次数用完了，也会退出。
+
+在本项目安装的 SDK 0.117.1 里，`APIUserAbortError` 和 `APIConnectionError` 都直接继承自 `APIError`，取消错误不是连接错误的子类。
+
+先判断取消，是为了把策略写得明明白白，而不是因为两者之间有什么继承关系。
+
+### 重试前的等待时间怎么算？
+
+这部分就是等待策略。确定可以重试之后，先执行 `retries += 1`，然后按顺序做三件事：
+
+1. 算指数退避。
+2. 加上随机抖动。
+3. 读取服务端的建议。
+
+```ts
+const exponential = Math.min(
+  baseDelayMs * 2 ** (retries - 1),
+  maxDelayMs,
+)
+const jittered = exponential * (
+  0.75 + random() * 0.25
+)
+const serverDelayMs = retryAfterMs(error, now)
+const delayMs =
+  serverDelayMs !== undefined &&
+  serverDelayMs <= MAX_RETRY_AFTER_MS
+    ? serverDelayMs
+    : Math.round(jittered)
+```
+
+`**` 是乘方。默认基数是 500 ms，上限是 8000 ms，算出来如下。默认最多只重试两次，所以只会用到前两行；后三行只是用来说明公式。
+
+| 重试序号 | 指数计算 | 封顶后的等待基准 |
+|---|---|---|
+| 1 | `500 × 2⁰` | 500 ms |
+| 2 | `500 × 2¹` | 1000 ms |
+| 3 | `500 × 2²` | 2000 ms |
+| 4 | `500 × 2³` | 4000 ms |
+| 5 及以后 | 继续翻倍，由 `Math.min` 封顶 | 8000 ms |
+
+连续失败时，等的时间越来越长，给服务端留出恢复的时间。
+
+`random` 默认是 `Math.random`，返回值在 `[0, 1)` 之间。所以 `0.75 + random() * 0.25` 落在 `[0.75, 1)` 之间。
+
+比如基准是 1000 ms，会被打散到 750 ms 到不足 1000 ms 之间；最后四舍五入，可能得到 1000 ms。这样即使很多客户端同时失败，也不会在同一时刻一起重试。
+
+`retryAfterMs(error, now)` 从错误响应里读取等待建议，统一换算成毫秒：
+
+| 读取顺序 | 响应头示例 | 换算结果 |
+|---|---|---|
+| 1 | `retry-after-ms: 1500` | 1500 ms |
+| 2 | `retry-after: 2` | 2000 ms |
+| 3 | `retry-after` 是 HTTP 日期 | 指定日期的时间戳减去 `now()`，至少为 0 |
+
+- 没有这个响应头，或者解析不出有效值：返回 `undefined`，由调用方改用本地的退避时间。
+- 解析出有效的 0：保留 0。
+- 解析成功后，还要过 `MAX_RETRY_AFTER_MS = 60_000` 这道策略检查。
+
+`now` 默认用 `Date.now`。测试时可以传一个固定的时间，不用依赖跑测试时的真实时钟。
+
+`maxDelayMs` 只限制本地的指数退避：
+
+- 服务端要求等 10 秒：这段代码就等 10 秒，不会被截成 8 秒。
+- 服务端要求等一小时：放弃这个建议，改用本地的退避时间。
+
+这里选择“改用本地策略”，而不是“截成 60 秒”。因为特别大的值更像是异常输入，不能拿它当作服务端同意 60 秒后再试。
+
+`retryAfterMs` 只负责解析，它自己不会等待。
+
+然后报告重试的信息：
+
+```ts
+request.onRetry?.({
+  attempt: retries,
+  delayMs,
+  error: errorMessage(error),
+})
+
+await sleep(delayMs, request.signal)
+```
+
+`?.(...)` 的意思是：有这个回调才调用。它把重试的序号、等待时长和错误描述交给外部显示。
+
+`errorMessage` 取的是 `Error.message`；如果抛出来的不是 Error，就用 `String(error)`。
+
+`onRetry` 本身不执行重试。真正的重新发送，发生在 `sleep` 正常结束之后，控制流回到下一轮 `while` 的时候。
+
+举个例子：第一次失败时没有服务端建议，传入的 `random()` 返回 0.5。
+
+1. `retries = 1`，指数基准是 500 ms。
+2. 乘以 0.875，得到 437.5 ms。
+3. 四舍五入，得到 438 ms。
+4. 报告“第 1 次重试，等待 438 ms”，然后开始等待。
+
+如果同一个错误带了 `retry-after: 2`，最后就改成等 2000 ms。
+
+### `resolve`、`reject` 从哪里来？
+
+它们是 JavaScript 在创建 Promise 时，传给回调的两个函数，不需要 import。我们只需要写一个接收它们的函数：
+
+```ts
+const waiting = new Promise<void>((resolve, reject) => {
+  setTimeout(() => {
+    resolve()
+  }, 1000)
+})
+
+await waiting
+console.log('等待结束')
+```
+
+`Promise` 的构造函数会马上调用我们传进去的函数，并把 `resolve` 和 `reject` 传给它。
+
+- 这里马上发生的，是启动计时器。
+- 一秒后，计时器调用 `resolve()`，Promise 变成成功，`await` 后面的代码接着执行。
+- 如果调用的是 `reject(error)`，Promise 变成失败，`await` 会抛出这个错误。
+
+传进去的回调执行完了，不等于 Promise 已经完成。Promise 什么时候完成，取决于什么时候调用 `resolve` 或 `reject`。
+
+这两个参数可以换名字，只是大家习惯这么叫。`Promise<void>` 表示成功时不用带具体的返回值，所以可以直接调用 `resolve()`。
+
+### `abortableSleep` 怎样让等待也能取消？
+
+普通的计时等待，不会自己响应 `AbortSignal`。`abortableSleep` 同时等两件事，哪个先发生就按哪个处理：计时器到期，或者 signal 发出取消事件。
+
+```ts
+signal.throwIfAborted()
+
+await new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(done, delayMs)
+
+  function cleanup(): void {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', onAbort)
+  }
+
+  function done(): void {
+    cleanup()
+    resolve()
+  }
+
+  function onAbort(): void {
+    cleanup()
+    reject(signal.reason)
+  }
+
+  signal.addEventListener('abort', onAbort, { once: true })
+})
+```
+
+进入等待之前，先检查 signal。如果已经取消了，就直接抛错。因为监听器收不到过去已经发生的取消事件。
+
+开始等待之后：
+
+- 时间到了：走 `done → resolve`。
+- 用户取消了：走 `onAbort → reject`。
+
+比如本来要等 10 秒，第 2 秒取消了，就马上清掉计时器，退出等待。
+
+两条路径都会执行 `cleanup`：
+
+- 取消时，清掉计时器。
+- 正常到期时，移除取消的监听。
+
+这样不会留下没用的资源。`once: true` 只在取消事件真的触发后，才自动移除监听；正常到期时，仍然要手动清理。
+
+`setTimeout(done, delayMs)` 传的是函数本身，等一会儿才调用。`function done()` 是函数声明，所以可以写在用它的位置后面。
+
+`done` 和 `onAbort` 能访问外层的 `resolve`、`reject`、`timer`，这也是闭包。
+
+最后注意错误是怎么传出去的：`await sleep(...)` 写在 `callModelWithRetry` 的 `catch` 分支里。
+
+- 等待被取消时，抛出的错误会直接离开这次模型调用，不会再被同一个 `catch` 接住去重试。
+- 时间正常到期，才会进入下一轮模型请求。
+
+### `throwIfAborted()` 通常放在哪，为什么等待前要检查？
+
+它只检查调用那一刻的状态，相当于 `if (signal.aborted) throw signal.reason`。没有取消就直接往下走，不会注册监听，也不会发起取消。[MDN：throwIfAborted](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/throwIfAborted)
+
+`abortableSleep` 在创建计时器和监听器之前检查，是为了处理“调用这个函数之前就已经取消了”的情况：
+
+```ts
+const controller = new AbortController()
+controller.abort()
+await abortableSleep(10_000, controller.signal)
+```
+
+如果入口没有这个检查，函数会注册一个收不到过去事件的监听器，然后一直等到计时器到期。
+
+- 入口检查：负责已经发生的取消。
+- `addEventListener`：负责之后发生的取消。
+
+从检查到注册监听，中间全是同步代码，没有 `await`。所以计时器和 Ctrl+C 的事件回调，不会插到这中间执行。
+
+如果以后在中间加了异步的准备步骤，就要重新检查一次状态，免得漏掉准备期间发生的取消。
+
+其他地方要不要检查，看后面要做什么：
+
+| 位置 | 当前代码示例 | 阻止什么 |
+|---|---|---|
+| 启动操作前 | `runChild` 中 `spawn` 之前 | 已取消还启动外部命令 |
+| 每轮开始时 | `runAgent` 的循环开头 | 已取消还请求下一轮模型 |
+| 异步等待后 | `checkApproval` 中 `await ask(...)` 之后 | 等待期间取消，却继续采用审批结果 |
+| 副作用前 | `prepared.execute(...)` 之前 | 审批结束后仍执行已取消的工具 |
+
+不用每一行前后都检查。重点是两个时间点：异步等待交出执行权之后，以及准备开始新工作之前。
+
+对不支持中途取消的操作，事后检查只能挡住下一步。比如 `readdir` 返回后检查 signal，可以不再处理目录结果，但不能让已经完成的读取变成没发生过。
+
+### `'abort'` 是事件名字，还是代表取消？
+
+两者都是。它是一个字符串形式的事件名，而且这是 `AbortSignal` 规定的“取消事件”的名字。
+
+字符串用来标识是哪个事件，“取消”这个含义是 API 规定的。写下这个字符串，本身不会发起取消。
+
+把监听、发起取消、移除监听分开来看：
+
+```ts
+// 监听取消：收到 'abort' 事件时，调用 onAbort
+signal.addEventListener('abort', onAbort)
+
+// 发起取消：首次取消时，更新 signal 的状态并触发 'abort' 事件
+controller.abort()
+
+// 移除监听：以后不再通知这个回调，不会撤销已经发生的取消
+signal.removeEventListener('abort', onAbort)
+```
+
+这里的 `signal` 来自 `controller.signal`。上面三行是为了对比几个 API 各管什么。本章实际的做法是：CLI 收到 Ctrl+C 后调用 `controller.abort()`，等待函数负责监听和清理。取消的路径是：
+
+```text
+CLI 调用 controller.abort()
+  → signal 变为已取消，并发出 'abort' 事件
+  → 执行已注册的 onAbort()
+  → cleanup() 清除计时器、移除监听
+  → reject(signal.reason)，让 await 抛出取消原因
+```
+
+- `'abort'` 必须按 API 规定的事件名来写。
+- `onAbort` 是我们自己取的函数名，改成 `handleCancel` 也行，只要注册和移除时用的是同一个函数。
+- `removeEventListener('abort', onAbort)` 传的是函数本身，没有写成 `onAbort()`。所以清理时不会调用它，也就不会执行 `reject()`。
+
+这用的是事件监听机制，可以类比成“订阅”和“取消订阅”：
+
+- 时间先到：`done()` 先移除取消的监听，再用 `resolve()` 把 Promise 标为成功。
+- 取消先发生：`onAbort()` 先清掉还没到期的计时器，再用 `reject()` 把 Promise 标为失败。
+
+停止计时器和结束 Promise，都是我们自己的回调做的。
+
+这里的 `signal` 叫“取消信号”。“信号量（semaphore）”是另一种东西，通常用来控制同时运行的数量。API 的定义可以对照 [MDN：AbortSignal 的 abort 事件](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/abort_event)。
+
+### 为什么 Ctrl+C 要同时监听 `process` 和 `rl`？
+
+因为这两个 `'SIGINT'` 名字一样，来源不同：
+
+- `process.on('SIGINT')` 等的是操作系统发来的信号。
+- `rl.on('SIGINT')` 等的是 readline 自己 `emit()` 出来的普通事件。这个字符串只是 Node 取的名字，和操作系统信号没有关系。
+
+键盘上的 Ctrl+C 本身只是一个字符 `0x03`。
+
+平时，终端驱动会把它翻译成 SIGINT 信号，发给进程。这个翻译是终端的一个开关。
+
+readline 为了处理方向键和退格，会把终端切到 raw mode，也就是关掉这个翻译。于是 `0x03` 原封不动地流进了 readline。
+
+readline 拿到它以后，按监听器的数量分两种情况处理：
+
+```js
+// node:internal/readline/interface
+case 'c':
+  if (this.listenerCount('SIGINT') > 0) {
+    this.emit('SIGINT')
+  } else {
+    // This readline instance is finished
+    this.close()
+    this[kQuestionReject]?.(new AbortError('Aborted with Ctrl+C'))
+  }
+```
+
+只监听 `process` 时，`listenerCount` 是 0，readline 会走 `close()`，把自己关掉。
+
+run 进行中按下的那一次，没有正在等待回答的 `question`。`kQuestionReject` 指向的是上一轮已经完成的 Promise，调用它什么效果也没有。所以屏幕上不会出现任何提示：
+
+- readline 已经坏掉了。
+- run 还在继续跑。
+- `controller.abort()` 从来没被调用。
+
+再按一次才有反应，原因是：`close()` 顺便 `pause()` 了输入，还把 raw mode 还原了。终端的翻译恢复了，这一次 Ctrl+C 才变成真正的信号。
+
+之后主循环回到 `rl.question('you> ')`，对着已经关闭的 readline 调用，抛出 `ERR_USE_AFTER_CLOSE`。
+
+所以，真正修好这个问题的不是“多了一个回调”，而是让 `listenerCount('SIGINT')` 从 0 变成 1。这样 readline 就从“把自己关掉”变成了“把事件转发给你”。
+
+两处注册各管一种输入：
+
+- 交互式终端：由 `rl` 转发。
+- 管道或 CI 这类非终端输入：没有 raw mode，仍然由 `process` 收到信号。
+
+这是“把 signal 一层层传下去”之外，很容易漏掉的一层。整条链的入口在终端。信号没进来，后面每一层写得再对，也不会被触发。
+
+## 收束：两条链路怎么传导
+
+本章的代码分散在六个文件里，但只有两条链路：
+
+- 取消：一个 signal 从 CLI 单向往下传。
+- 重试：一个循环被关在一层里面，上下两端都看不见它。
+
+### 取消：一个 signal 逐层往下
+
+```text
+Ctrl+C
+ ├─ rl.on('SIGINT')         交互式终端走这条
+ └─ process.on('SIGINT')    管道 / CI 走这条
+        │
+   onInterrupt() → controller.abort()
+        │
+        ▼  signal 作为参数逐层传下去
+buildSystemPrompt(env, cwd, signal)
+runAgent({ ..., signal })
+ │
+ ├─ 每轮开头   throwIfAborted()
+ │
+ ├─ callModel({ ..., signal })
+ │   └─ callModelWithRetry
+ │       ├─ messages.stream(..., { signal })
+ │       └─ abortableSleep(delayMs, signal)
+ │
+ ├─ executeToolCall
+ │   ├─ 入口     aborted → TOOL_ABORTED
+ │   ├─ 审批     rl.question(..., { signal })
+ │   ├─ 执行前   throwIfAborted()
+ │   └─ execute(env, signal)
+ │       ├─ readFile / writeFile(..., { signal })
+ │       └─ runChild
+ │           └─ 'abort' → stdin.end
+ │                      → SIGTERM → SIGKILL（进程组）
+ │
+ └─ 收尾   aborted → finish({ reason: 'aborted' })
+        │
+        ▼
+CLI 保存 result.messages，下一次 prompt 新建 controller
+```
+
+前面那张表是按位置列出每一处怎么处理。这里换个角度：每一层收到 signal 后，做的只是下面四件事之一。
+
+| 这一层当前在做什么 | 它的处理 |
+|---|---|
+| 还没开始下一步 | `throwIfAborted()`，不开始 |
+| 在等一个接受 signal 的 API | 把 signal 交给它 |
+| 在等一个不接受 signal 的东西 | 自己监听 `'abort'` |
+| 外部已经有进程在跑 | 实际发送终止信号 |
+
+第四件和前三件不一样。前三件只是让 JavaScript 这边不再等，第四件才真的让外部命令结束。只做前三件的话，`sleep 60` 还会在机器上继续跑。
+
+### 重试：一个循环关在一层里
+
+```text
+runAgent 的 for 循环
+ └─ callModel = callModelWithRetry(callModelAnthropic, req)
+      │
+      while (true)
+        try    return await callModelAnthropic(...)
+        catch  四个条件任一成立 → 原样 throw 给 runAgent
+                 signal.aborted          取消不是失败
+                 sawDelta                已吐字，不重放
+                 retries >= maxRetries
+                 !isRetryable(error)
+               否则 → 算 delay → onRetry()
+                    → abortableSleep → 再来一次
+```
+
+`runAgent` 不知道有重试这回事。一次成功的重试，对它来说完全看不出来：turn 计数不变，`messages` 也不变。CLI 也只是通过 `onRetry` 回调，多打印一行日志。
+
+### 两条链路的关系
+
+一句话概括：**重试不往上传，取消往下传、不回头。**
+
+- 重试的范围是一次模型请求。整个循环关在 `callModelWithRetry` 里面，上层拿到的，要么是成功的响应，要么是最后一次失败的错误。
+- 取消从 CLI 单向往下传。每一层只停自己负责的那部分，不替上层决定后面怎么做，也不替下层去执行停止。
+
+两条链路只在一个地方直接碰头：`callModelWithRetry` 里的那个 `if`。`signal.aborted` 和 `sawDelta` 是并列的两个否决条件：
+
+- `signal.aborted`：这次失败不是需要重试的故障。
+- `sawDelta`：重新请求会让用户看到重复的半句话。
+
+### 为什么这套传导不会把 CLI 打崩
+
+`runAgent` 用一个 `try / catch`，把所有的结束方式都整理成 `RunResult`：`end_turn`、`max_turns`、`aborted`、`failed`。CLI 只需要 `await` 一个结果对象，不需要接异常。
+
+所以取消之后，会话还活着，`messages` 也还合法：每个 `tool_use` 都配上了 `tool_result`。下一次 prompt 用新的 controller 继续。这就是本章所有改动最终要保证的结果。
+
+## 章末修正：服务端等待建议也必须有上限
+
+后来的审查补上了一个容易漏掉的输入检查：`Retry-After` 来自远端的响应，不能因为它叫“服务端建议”就无条件相信。
+
+解析和决策要分成两层：
+
+1. `retryAfterMs` 只负责把 header 解析成毫秒。
+2. `callModelWithRetry` 再决定要不要用这个值来决定等多久。
+
+当前的规则是：
+
+- 有效建议不超过 60 秒：照常使用。
+- 超过 60 秒、格式错误或者没有：都改用本地的指数退避加 jitter（随机抖动）。
+
+特别大的值不会被硬截成 60 秒。因为那会把“服务端要求很久以后再来”，改写成“60 秒后就可以再来”。
+
+对应的回归测试用 `retry-after: 3600` 验证：实际等待仍然是本地第一轮的 375 ms。测试和终端都不会真的停一个小时。
