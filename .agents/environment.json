@@ -1,0 +1,9 @@
+{
+  "install": "npm ci && npm --prefix code ci",
+  "terminals": [
+    {
+      "name": "Site Dev Server",
+      "command": "npm run dev -- --host 127.0.0.1 --port 4321"
+    }
+  ]
+}
