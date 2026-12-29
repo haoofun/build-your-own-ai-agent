@@ -39,7 +39,7 @@ description: '让用户把可信行为文本按需加入 Session，并作为一�
 - `SessionState.skills` 保存完整正文，不保存路径。重启后恢复的是加载当时的版本，不会悄悄读到磁盘上的新版本。
 - 单份正文最多 64,000 字符。每个 Session 最多 8 份，累计最多 128,000 字符。加载和 JSONL 恢复守同一组上限。
 - Skill 只在加载时追加一次消息，不进入 stable system。之后满足缓存条件时，可以跟着历史一起复用。
-- Skill 不能增加工具，不能绕过审批，也不能改 runtime 的判断规则。它诱导出来的 Bash / MCP 调用，仍走原来的 Tool 管线。
+- Skill 不能增加工具，不能绕过审批，也不能改 runtime 的判断规则。它诱导出来的 `bash` / MCP 调用，仍走原来的 Tool 管线。
 - 第三方 Skill 对 runtime 只是字符串，对模型却可能是行为指令。这里用 user 消息，它不会因此拿到 system 的优先级。只加载用户信任的文件。
 - 不做 Skill registry、目录扫描、自动匹配、frontmatter parser 或命令框架。
 
@@ -141,7 +141,7 @@ Skills、子 agent 和 MCP 看起来都像插件，其实改的是不同的层�
 - 子 agent 增加的是**隔离的上下文和独立的预算**。
 - MCP 增加的是**外部可执行的能力**。
 
-第 15 章的 explorer 用自己的 `EXPLORER_SYSTEM` 和 fresh messages，所以不会继承 parent 已经加载的 Skills。它也只拿到 Read / Grep，不继承 parent 的 MCP。
+第 15 章的 explorer 用自己的 `EXPLORER_SYSTEM` 和 fresh messages，所以不会继承 parent 已经加载的 Skills。它也只拿到 `read_file` / `grep`，不继承 parent 的 MCP。
 
 如果某个 worker 确实需要一份 Skill 或一个远端工具，parent 必须明确把这项能力加进 child 的 system 或 Tool Map。不能让父层的扩展悄悄穿过隔离边界。
 
@@ -706,17 +706,15 @@ test('re-injects loaded Skills after compaction', async () => {
 
 ```text
 请求 A：未加载正文
-请求 B：加载后第一次请求
-请求 C：不再改变 system 的下一轮
+请求 B：加载 Skill 后的第一次请求
+请求 C：保持已加载状态、继续发下一条普通消息
 ```
 
 通过条件：
 
-- A 的 system 没有 marker，B/C 各只有一份。
-- B 的完整 input token 比 A 大，并且出现对应的 cache creation。
-- C 的 `cache_read_input_tokens > 0`。
-
-注意：上面第一条还是按“Skill 放进 system”的旧做法写的。本章现在把 Skill 追加成消息，见前面的代码和章末修正。
+- A、B、C 的 `system` 逐字节不变；A 的 `messages` 没有 `<loaded-skill>`，B 和 C 的历史里各只有一份（不重复追加）。
+- B 的完整 input token 比 A 大，并且新增部分出现对应的 cache creation。
+- C 的 `cache_read_input_tokens > 0`，已加载的 Skill 正文随历史前缀命中缓存。
 
 不要把“token 差值等于正文字数”写死。原因有两个：
 

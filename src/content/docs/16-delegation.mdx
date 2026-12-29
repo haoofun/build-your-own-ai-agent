@@ -38,7 +38,7 @@ parent task tool_use
 - 编一个 `src/foo.ts:1`，能过正则。
 - 甚至 `example.com:8080` 这种长得像路径的东西，也可能过正则。
 
-所以 parent 仍要自己重新 Read 或 Grep。目前“必须复查”只写在工具 description 里，再靠真实验收来检查，runtime 没有强制。
+所以 parent 仍要自己重新调用 `read_file` 或 `grep`。目前“必须复查”只写在工具 description 里，再靠真实验收来检查，runtime 没有强制。
 
 报告能复查，降低了“只能相信一段流畅文字”的风险。但它没有解决 prompt injection（文件内容里藏着诱导模型的指令）。仓库文件仍是不可信输入。child 可能引用一段真实存在、却带着诱导指令的文本。
 
@@ -778,7 +778,7 @@ test('starts at most two explorer tasks in one parent run', async () => {
 
 完整的取消账本测试也要保留。过程如下：
 
-1. child 完成一次模型调用后，进入一个会阻塞的 Grep。
+1. child 完成一次模型调用后，进入一个会阻塞的 `grep`。
 2. fake env 在执行时触发同一个 controller。
 3. 随后它像真实的进程适配器一样，以 abort 拒绝。
 
@@ -1018,7 +1018,7 @@ test('abort after execution retains nested usage even when the post hook is skip
 
 ## 已验证的边界
 
-- **D5 parent 报 2,603，explorer 实烧 26,639，漏账接近九成**。`ToolResult.usageDelta` 上卷；outer RunResult 与 Session 各只 merge 一次。
-- **explorer 把 compaction 错说在 README 与 node_modules，parent 无从复查**。success 至少要求可定位证据；父 transcript 必须出现独立 Read/Grep 复核。
+- **前期原型中 parent 只报 2,603 token，explorer 实际消耗 26,639，漏账接近九成**。`ToolResult.usageDelta` 上卷；outer RunResult 与 Session 各只 merge 一次。
+- **explorer 把 compaction 错说在 README 与 node_modules，parent 无从复查**。success 至少要求可定位证据；父 transcript 必须出现独立的 `read_file` / `grep` 复核。
 
 下一部分先按需加载 Skills，再把 stdio MCP 工具接进同一张 Tool Map。两者都沿用现有的 `runAgent`。

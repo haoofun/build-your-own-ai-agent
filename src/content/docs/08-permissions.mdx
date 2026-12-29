@@ -771,6 +771,8 @@ function makeEnv(): {
     execCalls,
     readCalls,
     env: {
+      cwd: '/workspace/demo',
+      absolutePath: (filePath) => `/workspace/demo/${filePath}`,
       readFile: async () => {
         readCalls.count += 1
         return 'safe evidence'
@@ -999,10 +1001,13 @@ test('a denial is returned to the model and it can choose a read-only alternativ
 test('always approval is scoped to one exact operation key', async () => {
   const asked: string[] = []
   const allowedForSession = new Set<string>()
+  const { env } = makeEnv()
   const ask = async (request: ApprovalRequest) => {
     const scope = request.scope
     asked.push(
-      scope.kind === 'bash' ? scope.command : scope.kind,
+      scope.kind === 'bash'
+        ? `bash:${scope.command}`
+        : scope.kind,
     )
     return scope.kind === 'bash' && scope.command === 'npm test'
       ? 'session' as const

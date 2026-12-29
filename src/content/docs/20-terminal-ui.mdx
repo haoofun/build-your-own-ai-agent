@@ -462,7 +462,7 @@ export function createSafeRenderer(
 }
 ```
 
-`compaction_start` / `compaction_end` 已经在第 12 章加进了 `AgentEvent`。如果你实际 checkpoint 里的字段名不一样，以真实的事件类型为准，同步改这里，不要新建意思相近的事件。
+`compaction_start` / `compaction_end` 直接消费第 12 章已经在 `AgentEvent` 里定义好的事件结构，不需要为渲染层另建一套意思相近的事件。
 
 新建 `src/terminal-approval.ts`。它和 renderer 之间没有 import 关系：
 
@@ -1194,7 +1194,7 @@ npm test
 npm run typecheck
 ```
 
-真实验收用同一条任务，它会产生 markdown、Edit diff 和很长的工具结果：
+真实验收用同一条任务，它会产生 markdown、`edit_file` diff 和很长的工具结果：
 
 ```bash
 byoaa

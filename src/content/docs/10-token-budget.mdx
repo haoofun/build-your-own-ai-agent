@@ -14,7 +14,7 @@ description: '拆开累计成本与上下文真值，并用 afterToolCall 在工
 
 1. 算清已经花了多少。
 2. 算清下一次请求还装不装得下。
-3. 限制工具送进来的文本：Read 要能继续往下翻页；其他大输出先只保留开头和结尾。
+3. 限制工具送进来的文本：`read_file` 要能继续往下翻页；其他大输出先只保留开头和结尾。
 
 ## 能力边界与控制流
 
@@ -118,13 +118,13 @@ Haiku 4.5 自带 context awareness（模型能感知自己的上下文用量）�
 
 没选其他方案，不是因为它们没用。而是因为它们分别属于另外的问题：有的是 provider 的 beta 功能，有的是跨会话检索，有的是下一阶段的任务隔离。
 
-## 先让 Read 能读到下一页
+## 先让 `read_file` 能读到下一页
 
-假设文件中间有一行要改，但 Read 返回的内容只剩开头和结尾。再读一次，还是这两段。
+假设文件中间有一行要改，但 `read_file` 返回的内容只剩开头和结尾。再读一次，还是这两段。
 
 模型拿不到中间的原文，就没法给 `edit_file` 一个可靠的 `old_string`。
 
-给 Read 加上 `offset` 和 `limit`，它就能要指定的行。下面用一个五行的文件演示，故意每次只读三行，这样一屏就能看完翻页的过程。
+给 `read_file` 加上 `offset` 和 `limit`，它就能要指定的行。下面用一个五行的文件演示，故意每次只读三行，这样一屏就能看完翻页的过程。
 
 工具结果是由后面的 formatter 生成的。调用参数是写好的示例，不代表模型已经自己学会了翻页。
 
@@ -236,7 +236,7 @@ export function formatReadPage(
 }
 ```
 
-修改 `src/tools.ts` 里现有的 Read definition 和 `prepareReadFile`，其他工具沿用第 09 章。schema 里的描述是写给模型看的，`prepare` 仍然要自己校验：
+修改 `src/tools.ts` 里现有的 `read_file` definition 和 `prepareReadFile`，其他工具沿用第 09 章。schema 里的描述是写给模型看的，`prepare` 仍然要自己校验：
 
 ```ts title="src/tools.ts"
 import { formatReadPage, readPositiveInteger, READ_MAX_LINES } from './read-page.js'
@@ -272,9 +272,9 @@ export function prepareReadFile(input: unknown): PreparedToolCall {
 }
 ```
 
-现在，Read 的正常结果不会再被本章默认的通用截断器挖空。如果 host 另外调低了全局预算，必须同时调低页面预算。
+现在，`read_file` 的正常结果不会再被本章默认的通用截断器挖空。如果 host 另外调低了全局预算，必须同时调低页面预算。
 
-Bash、Grep 和以后接入的 MCP，仍然主要靠通用截断来保护。所以不能因为 Read 有了分页，就删掉 `afterToolCall`。
+`bash`、`grep` 和以后接入的 MCP，仍然主要靠通用截断来保护。所以不能因为 `read_file` 有了分页，就删掉 `afterToolCall`。
 
 新建 `src/usage.ts`。账本分四类记：普通 input、cache read、cache creation、output。cache creation 再按 TTL（缓存有效期）分开记，否则第 11 章没法准确算钱：
 

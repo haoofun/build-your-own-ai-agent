@@ -123,6 +123,8 @@ report
 }
 ```
 
+仓库参考实现（`code/eval/configs/*.json`）在此基础上把单次上限收紧到 `"maxUsd": 0.25`、更新到了 `"eval/pricing/2026-11-09.json"`，并显式附带了一组较小的 `compaction` 窗口参数（`contextWindow: 16000`），以便在低成本的受控长上下文任务里稳定触发压缩；三份配置在 `name` 与 `features` 之外依然保持逐字等价。
+
 新建 `eval/experiment.ts`。准备阶段读取当前的任务，运行阶段只认冻结后的 hash：
 
 ```ts title="eval/experiment.ts"

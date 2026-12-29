@@ -92,14 +92,14 @@ import ChapterMilestone from '../../components/ChapterMilestone'
 },
 ```
 
-`write_file` 用来更新整个文件，不是要追加某一小段。我们在工具描述必须把这个语义说清楚，否则模型可能拿一段补丁去覆盖整个文件。
+`write_file` 用来更新整个文件，不是要追加某一小段。我们在工具描述里必须把这个语义说清楚，否则模型可能拿一段补丁去覆盖整个文件。
 `edit_file` 用来更新文件中的部分文本，这里不用行号，也不让模型生成 unified diff。模型只需要提供旧文本和新文本。
-`grep` 用来帮助模型搜索文件路径，在上一章中，如果模型在调用 `read_file` 没有得到期望的结果，`grep` 可以帮它准确的定位文件路径，得到正确的参数后重新调用工具。
+`grep` 用来帮助模型搜索文件路径，在上一章中，如果模型在调用 `read_file` 没有得到期望的结果，`grep` 可以帮它准确地定位文件路径，得到正确的参数后重新调用工具。
 `bash` 用来执行命令，工具定义描述中最后一句描述很重要，"Each call starts a new shell."，这代表每次 `bash` 调用都会启动新的 shell，每次执行命令的环境都是独立的。
 
 ## 实现 write_file 和 edit_file
 
-新增一个 helper 函数 `stringField()` 提取出工具函数中校验字符串参数的代码
+新增一个 helper 函数 `stringField()`，提取出工具函数中校验字符串参数的代码：
 
 ```ts title="src/tools.ts"
 function stringField(input: ToolInput, key: string): string {
@@ -146,7 +146,7 @@ export async function writeFileTool(input: unknown): Promise<string> {
 
 成功时也要返回有内容的结果。模型看不到 `await writeFile(...)` 是否成功，只能看到我们放进 `tool_result` 的字符串。
 
-`edit_file` 先读取文件，再进行边界情况的检查，当 oldString 为空、oldString 和 newString相同时抛出异常，计算 oldString 出现的次数，当出现 0 次或者大于 1 次时抛出异常，要求模型给出更准确的参数，或者扩展上下文给出唯一的 oldString。
+`edit_file` 先读取文件，再进行边界情况的检查：当 `oldString` 为空、`oldString` 和 `newString` 相同时抛出异常；计算 `oldString` 出现的次数，当出现 0 次或者大于 1 次时抛出异常，要求模型给出更准确的参数，或者扩展上下文给出唯一的 `oldString`。
 
 ```ts title="src/tools.ts"
 export async function editFileTool(input: unknown): Promise<string> {
@@ -191,9 +191,9 @@ export async function editFileTool(input: unknown): Promise<string> {
 }
 ```
 
-当模型需要批量修改时，`edit_file` 工具也能发挥作用，模型可以为每一处修改分别向外扩上下文，构造出 5 个各自唯一的 old_string 然后调用工具，这是因为 agent loop 本身就是重复机制，所以工具不需要批量版本。
+当模型需要批量修改时，`edit_file` 工具也能发挥作用，模型可以为每一处修改分别向外扩上下文，构造出 5 个各自唯一的 `old_string` 然后调用工具，这是因为 agent loop 本身就是重复机制，所以工具不需要批量版本。
 
-这里没有直接将 newString 作为第二个入参，而是使用了箭头函数作为入参，这是为了避免 newString 可能出现的特殊字符比如 `$&`、`$`` 被 JS 当作一个替换模板解析
+这里没有直接将 `newString` 作为第二个入参，而是使用了箭头函数作为入参，这是为了避免 `newString` 可能出现的特殊字符（比如 `$&`、`` $` ``）被 JS 当作替换模板解析：
 
 ```ts
 content.replace(oldString, () => newString)
@@ -201,7 +201,7 @@ content.replace(oldString, () => newString)
 
 ## 用子进程实现 grep 和 bash
 
-在实现 `bash` 和 `grep` 工具时，我们需要使用到 Node 提供的 node:child_process 模块其中的 exec() 和 execFile() 函数。
+在实现 `bash` 和 `grep` 工具时，我们需要使用到 Node 提供的 `node:child_process` 模块中的 `exec()` 和 `execFile()` 函数。
 
 ```ts title="src/tools.ts"
 import {
@@ -214,9 +214,9 @@ const execAsync = promisify(exec)
 const execFileAsync = promisify(execFile)
 ```
 
-grep、npm、git 都不是 JavaScript 函数，而是操作系统里的其他程序。为了执行这些命令，我们需要 让 Node 启动另一个程序，等待它执行结束，然后把执行结果拿回来。exec() 和 execFile() 可以做这个事情。
-exec() 接收一整条命令字符串，Node 会把这条命令交给 shell，由 shell 解析并执行。而 execFile() 会直接告诉 Node 要执行什么程序，以及分别给它哪些参数。因此对于 grepTool 工具，我们可以直接使用 execFile() ，这样也可以避免处理 shell 解析特殊字符导致的歧义。而 bashTool 必须使用 exec() ，这样可以更灵活的使用 npm、git 等命令行工具，这两个工具函数同时引入不是重复。
-exec() 和 execFile() 是 Node 较早期的 callback 风格 API：命令执行完成后，它们通过回调函数交回结果。它们本身已经是异步的，并不需要 promisify() 才能并发执行。这里使用 promisify()，只是把 callback 接口转换成 Promise 接口，让我们可以继续使用项目中统一的 async/await 写法。
+`grep`、`npm`、`git` 都不是 JavaScript 函数，而是操作系统里的其他程序。为了执行这些命令，我们需要让 Node 启动另一个程序，等待它执行结束，然后把执行结果拿回来。`exec()` 和 `execFile()` 可以做这个事情。
+`exec()` 接收一整条命令字符串，Node 会把这条命令交给 shell，由 shell 解析并执行。而 `execFile()` 会直接告诉 Node 要执行什么程序，以及分别给它哪些参数。因此对于 `grepTool` 工具，我们可以直接使用 `execFile()`，这样也可以避免处理 shell 解析特殊字符导致的歧义。而 `bashTool` 必须使用 `exec()`，这样可以更灵活地使用 `npm`、`git` 等命令行工具，这两个工具函数同时引入不是重复。
+`exec()` 和 `execFile()` 是 Node 较早期的 callback 风格 API：命令执行完成后，它们通过回调函数交回结果。它们本身已经是异步的，并不需要 `promisify()` 才能并发执行。这里使用 `promisify()`，只是把 callback 接口转换成 Promise 接口，让我们可以继续使用项目中统一的 `async/await` 写法。
 
 程序调用都会返回 `stdout`、`stderr`、`exit code`，例如：
 
