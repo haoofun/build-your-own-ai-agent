@@ -69,7 +69,7 @@ SDK v2 支持三种协商模式：
 
 需要连 modern server 时，用户要在那一个 server 的配置上明确写 `"protocol": "auto"`。验收要同时覆盖 modern 和 legacy。
 
-这个默认值是按 `@modelcontextprotocol/client@2.0.0` 和 2026-07-28 规范定下来的。以后 SDK 改了默认值，或者 server 生态明显迁移了，应该重新做 spike。不能把 2026 年 8 月的兼容策略当成永远正确。[官方 protocol versions](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)给出了 `legacy` / `auto` / pin 的精确定义。
+这个默认值是按 `@modelcontextprotocol/client@2.4.0` 和 2026-07-28 规范定下来的。以后 SDK 改了默认值，或者 server 生态明显迁移了，应该重新做实验核对。不能把 2026 年的兼容策略当成永远正确。[官方 protocol versions](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)给出了 `legacy` / `auto` / pin 的精确定义。
 
 ### 工具表增加的是上下文占用，不一定每轮全价
 
@@ -87,11 +87,11 @@ MCP 的工具定义和本地工具一起，放在 Anthropic 请求前缀的最�
 
 ### 远程结果是截断防线的重要客户
 
-第 10 章用本地 Read 读十万行 fixture，验收分页；通用的 head / tail 截断，另外用一个超长的 fake Tool 验证。但在真实使用里，浏览器快照、大文件读取和查询结果，会让 MCP 成为更常见的超长结果来源。
+第 10 章用本地 `read_file` 读十万行 fixture，验收分页；通用的 head / tail 截断，另外用一个超长的 fake Tool 验证。但在真实使用里，浏览器快照、大文件读取和查询结果，会让 MCP 成为更常见的超长结果来源。
 
 远程的 `ToolResult.content` 进入 messages 之前，仍然经过同一个 `truncateToolResult`。非文本的原始 block 放进事件的 `details`，供终端诊断，不复制进模型上下文。
 
-这里不先写一个凭空想象的 Playwright 数字。mini-spike（小规模探路实验）必须固定 server 包的版本和页面，记录三组数据：
+这里不先写一个凭空想象的 Playwright 数字。实测验收时必须固定 server 包的版本和页面，记录三组数据：
 
 1. 原始结果的字符数 / 估算 token。
 2. 截断后的字符数 / 估算 token。
@@ -103,21 +103,19 @@ MCP 的工具定义和本地工具一起，放在 Anthropic 请求前缀的最�
 
 在 agent 实现包里安装正式的 v2 client。
 
-进入本章 checkpoint 时，按这几步整理第 18 章的手写代码：
+进入本章时，按这几步整理第 18 章的手写代码：
 
-1. 把手写文件、probe 和 fixtures 移到 `examples/mcp-handwritten-client/`。
-2. 配一份 README，说明它是教学用的 vertical slice。
-3. 删掉最终 CLI 里的 `mcp:probe` 入口。
-4. 生产代码 `src/` 里只留 SDK 适配器。
+1. 把手写协议实现与探针移到 `examples/mcp-handwritten-client/`，`npm run mcp:probe` 指向新路径以便随时对照复跑。
+2. 测试共用的 `fixtures/mcp/` 保留在项目目录下，同时供给手写探针与自动化测试。
+3. 生产代码 `src/` 里只留 SDK 适配器。
 
-这样既保留了“先手写协议、再切 SDK”的过程证据，也不会留下 500 行没人 import 的孤儿文件：
+这样既保留了“先手写协议、再切 SDK”的过程证据，也不会在 `src/` 里留下没人 import 的孤儿模块：
 
 ```text
 examples/mcp-handwritten-client/
-  README.md
-  src/mcp-protocol.ts
-  src/mcp-probe.ts
-  fixtures/
+  client.ts
+  probe.ts
+fixtures/mcp/
 ```
 
 下面这些 SDK v2 能力，都已经对照官方 [protocol-version 说明](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)、[2026-07-28 migration](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/support-2026-07-28.md)和 [v2 upgrade guide](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md)核对过：
@@ -127,7 +125,7 @@ examples/mcp-handwritten-client/
 - `serveStdio(..., { legacy: 'reject' })`。
 - 不带 cursor 的 `listTools()` 自动聚合分页，默认上限 64 页。
 
-**对过文档不等于实现验收通过。** 要先锁定下面的精确包版本，然后这三项全部通过，状态才能从“待 mini-spike”改成 Implemented：
+**对过文档不等于实现验收通过。** 锁定下面的精确包版本后，要同时跑通这三项验证：
 
 1. 真实的 `tsc` 编译。
 2. legacy / modern 两个 fixture。
@@ -137,11 +135,11 @@ examples/mcp-handwritten-client/
 {
   "dependencies": {
     "@anthropic-ai/sdk": "^0.117.1",
-    "@modelcontextprotocol/client": "2.0.0"
+    "@modelcontextprotocol/client": "2.4.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/server": "2.0.0",
-    "zod": "^4.4.3"
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
   }
 }
 ```
@@ -759,7 +757,7 @@ export async function closeMcpConnections(
 
 修改 `src/cli.ts`。MCP 在 REPL 之前启动，但每个 server 各自降级。
 
-Task 的只读工具仍然只从本地 Read / Grep 创建。不能因为 parent 接了 MCP，就把远端能力漏给 child：
+Task 的只读工具仍然只从本地 `read_file` / `grep` 创建。不能因为 parent 接了 MCP，就把远端能力漏给 child：
 
 ```ts title="src/cli.ts"
 import { truncateToolCallResult } from './context.js'
@@ -978,7 +976,7 @@ void serveStdio(buildServer, { legacy: 'reject' })
 - 同一组远端工具以不同顺序返回：最终公开定义的 ASCII 顺序和序列化结果必须完全一样。
 - server 一直返回重复的或不断变化的 cursor：SDK 在 64 页上限处失败，整台 server 被跳过，前面几页的工具也不留下。
 - `result.isError: true`：得到 `ToolResult` 的 error 分支，`error.code = MCP_TOOL_ERROR`，details.errorKind 为 `tool`。
-- JSON-RPC error：得到 `protocol`。kill 掉 server 后再调用：得到 `sdk` / `CONNECTION_CLOSED`，本地 Read 仍可用。
+- JSON-RPC error：得到 `protocol`。kill 掉 server 后再调用：得到 `sdk` / `CONNECTION_CLOSED`，本地 `read_file` 仍可用。
 - image / audio / resource block：给模型的是带类型的占位文本，原始 block 原样留在 details。空 content 不产生空的 tool result。
 - 调用挂起时 Abort：parent messages 里的 MCP tool use / result 仍成对，CLI 可以继续下一个 prompt。
 - 有副作用的 fixture 先写一条执行记录，再故意让响应超时：runtime 只返回“结果未知”的 `isError`，执行记录只有一条，证明没有自动重试。
@@ -989,11 +987,11 @@ void serveStdio(buildServer, { legacy: 'reject' })
 
 1. 选一个当天能装上的版本并锁定。把命令、包版本、协商出的 era 和 transcript 一起存档。
 2. 让模型调用远程 echo / browser / filesystem 中的一个确定性工具。必须看到统一的审批；允许后收到结果；拒绝时 server 不执行。
-3. 再加一个一定不存在的 command。agent 应该给出 warning，然后照常回答，并使用本地 Read。
+3. 再加一个一定不存在的 command。agent 应该给出 warning，然后照常回答，并使用本地 `read_file`。
 
 再测运行中 kill 掉 server：
 
-1. 第一次远程调用返回 `isError`，随后本地 Read 仍然成功。
+1. 第一次远程调用返回 `isError`，随后本地 `read_file` 仍然成功。
 2. 工具名仍留在请求的工具表里，第二次远程调用再次失败。
 
 这正是“不自动重连、不动态下架”的明确验收，不能把它误记成“bug 已修复”。
@@ -1025,8 +1023,8 @@ void serveStdio(buildServer, { legacy: 'reject' })
 
 ## 已验证的边界
 
-- **D6 把 MCP 启动放在 `main()` 最前，一个 server 连不上拖垮整个 agent**。per-server connect / list / stage 失败只 warning 并 close；配置解析错误仍 fail-fast。
-- **D6 在 CLI 用一句 `throw` 把 tool error 与 protocol error 压成同一层**。`tool` / `protocol` / `sdk` / `unknown` details 分类，模型文本也保留不同前缀。
+- **早期手写原型把 MCP 启动放在 `main()` 最前，一个 server 连不上就拖垮整个 agent**。per-server connect / list / stage 失败只 warning 并 close；配置解析错误仍 fail-fast。
+- **早期原型在 CLI 用一句 `throw` 把 tool error 与 protocol error 压成同一层**。`tool` / `protocol` / `sdk` / `unknown` details 分类，模型文本也保留不同前缀。
 - **server 自报 name 含斜杠，或 lossy sanitize 造成碰撞**。public name 使用配置 alias；整批 stage 后显式冲突检查，不静默覆盖。
 
 ## 章末修正：能力扩展与前缀扩展不是一回事

@@ -50,7 +50,7 @@ parent runAgent
 
 这不代表读取没有风险。读到 secret，或者遇到 prompt injection（文件内容里藏着诱导模型的指令），仍然可能发生。
 
-它还暂时避开了一个交互归属的问题。第 08 章里，只有 CLI 能占用终端询问权限。如果 child 拿到了 Write 或 Bash，就必须回答两个问题：嵌套的审批由谁来显示？父 run 这时在等什么？
+它还暂时避开了一个交互归属的问题。第 08 章里，只有 CLI 能占用终端询问权限。如果 child 拿到了 `write_file` 或 `bash`，就必须回答两个问题：嵌套的审批由谁来显示？父 run 这时在等什么？
 
 当前 child 没有需要审批的工具，所以不把这个问题藏进 Task 内部。写操作的 worker 延后做，不只是因为要用 worktree，也因为权限交互还没定义好。
 
@@ -96,7 +96,7 @@ child 不直接更新 Todo。Task 返回了，也不自动等于计划里这一�
 
 本书的 bounded explorer（有上限的调查 worker）不复用第 12 章的有损 compaction。它靠两样东西控制体积：已有的工具结果截断，以及一个很小的 turn 上限。到了上限，就承认调查不完整。
 
-原因来自 D5：当时 explorer 复用了主 agent 的 compaction，搜索证据被 summary 摘掉了，它还是给出了一个很顺的错误答案。这是本项目针对“短命、只读的调查 worker”做的取舍，不推广成“所有子 agent 都不该压缩”。
+原因来自前期原型实验：当时 explorer 复用了主 agent 的 compaction，搜索证据被 summary 摘掉了，它还是给出了一个很顺的错误答案。这是本项目针对“短命、只读的调查 worker”做的取舍，不推广成“所有子 agent 都不该压缩”。
 
 ## 无人盯屏时，先给重复失败一个出口
 
@@ -135,8 +135,8 @@ Claude Code 文档里写的“连续三次被分类器阻止后，改回人工�
 
 这个小检测器故意漏掉一些循环：
 
-- Read 和 Edit 交替失败，不会触发。
-- 当前 Bash 的非零退出码仍然被当成成功结果，也不会触发。
+- `read_file` 和 `edit_file` 交替失败，不会触发。
+- 当前 `bash` 的非零退出码仍然被当成成功结果，也不会触发。
 - 权限拒绝、规划模式阻止和取消，都不算工具失败。
 
 它也看不到外部世界的变化。如果别的进程刚刚修好了那个文件，跳过重试可能会过早放弃。所以 `no_progress` 的意思只是“碰到了这条重复失败规则”，不是“任务已经没法做”。`maxTurns` 仍然要保留。
@@ -853,7 +853,7 @@ test('saved planning survives reload, and malformed mode never defaults to writa
 
 ## 已验证的边界
 
-- **D5 child 烧 26,639 token，parent 只报 2,603**。本章在结果中显示 child usage 并停用 `/cost`，不把缺口伪装成正确账本。
+- **前期原型实测 child 消耗 26,639 token，parent 只报 2,603**。本章在结果中显示 child usage 并停用 `/cost`，不把缺口伪装成正确账本。
 - **child 复用有损 compaction 后摘掉搜索证据，仍流畅答错**。bounded explorer 禁用 compaction，沿用结果截断并固定 `maxTurns: 6`。
 
 隔离已经做到了。但 Task 返回的仍然是一段没法强制复核的文字，child 的账单也还停在 `details` 里。[下一章](/16-delegation)让 ToolResult 带上嵌套的 usage，把成功条件收紧，并把证据、输出上限和取消故障放在一起验收。

@@ -136,13 +136,13 @@ Agent SDK 还提供了 `setPermissionMode()`，由宿主程序改变之后工具
 2. 模型能提交方案。
 3. 宿主程序负责确认。
 
-模式开着时，执行前的 hook 会阻止所有带 `approval` 的调用，包括 Write、Edit、Bash，以及后面章节的 MCP。Read、Grep、Todo 和只读的 Task 仍然能用。
+模式开着时，执行前的 hook 会阻止所有带 `approval` 的调用，包括 `write_file`、`edit_file`、`bash`，以及后面章节的 MCP。`read_file`、`grep`、`todo_write` 和只读的子 agent 工具仍然能用。
 
 这个限制比两款产品都保守。它们允许一部分用于调查的命令，而我们暂时不做命令分类器。
 
 ### 切换时不换工具表
 
-进入规划模式后，Write 仍然在发给模型的工具表里。如果模型调用它，执行前的 hook 会返回“正在规划”的错误，文件不会被改动。这样就不用为两种模式维护两套工具定义。
+进入规划模式后，`write_file` 仍然在发给模型的工具表里。如果模型调用它，执行前的 hook 会返回“正在规划”的错误，文件不会被改动。这样就不用为两种模式维护两套工具定义。
 
 这样做也保住了请求前缀。Claude Code 团队明确写过他们的做法：
 
@@ -1029,7 +1029,7 @@ npm run dev
 
 ## 已验证的边界
 
-- **D5 的 Todo 使用模块级全局，只因 explorer 没拿到工具才没有串状态**。工具工厂闭包绑定 run-local draft；并列 draft 测试守住隔离。
+- **早期原型把 Todo 放在模块级全局变量里，只因 explorer 没拿到写工具才没有串状态**。工具工厂闭包绑定 run-local draft；并列 draft 测试守住隔离。
 - **旧 JSONL 没有 `todos` 导致升级后无法恢复**。不迁移旧快照；缺字段的完整记录明确失败，用户须从新会话开始。
 - **`todos` 类型错误被 `as SessionState` 带进 runtime**。字段非法时当前完整快照直接失败；未知字段仍忽略。
 

@@ -935,7 +935,7 @@ test('keeps both needles through truncation, compaction and tail recovery', asyn
 3. 手动截掉 JSONL 最后一行的一部分，再启动，应该带 warning 回到前一份快照。
 4. 另写一条字段非法的完整记录，启动必须失败，而不是回退。
 5. 把快照复制到不同的 cwd，也必须拒绝静默恢复。
-6. 恢复后第一次 Write / Bash，仍然要重新询问权限。
+6. 恢复后第一次 `write_file` / `bash`，仍然要重新询问权限。
 
 ## 已验证的边界
 

@@ -623,20 +623,61 @@ export async function runOracles(
 给 `src/model.ts` 加一个构造函数，传入精确的模型和输出上限。它返回的仍是原来的 `CallModel`，不增加 Provider 层：
 
 ```ts title="src/model.ts"
+export function buildMessageParams(
+  request: ModelRequest,
+  options: {
+    model?: string
+    maxTokens?: number
+    temperature?: number
+  } = {},
+): Anthropic.MessageStreamParams {
+  const limit = options.maxTokens ?? 8192
+
+  return {
+    model: options.model ?? MODEL,
+    max_tokens: Math.min(request.maxTokens ?? limit, limit),
+    ...(options.temperature === undefined
+      ? {}
+      : { temperature: options.temperature }),
+    system: request.system,
+    messages: request.messages,
+    tools: request.tools,
+    cache_control: {
+      type: 'ephemeral',
+      ttl: '5m',
+    },
+    ...(request.tools.length === 0
+      ? {}
+      : {
+          tool_choice: {
+            type: 'auto' as const,
+            disable_parallel_tool_use: false,
+          },
+        }),
+  }
+}
+
 export function createAnthropicCallModel(options: {
   client: Anthropic
   model: string
   maxTokens: number
   // 显式冻结采样参数：默认值由 provider 决定，不该由默认值决定实验结论。
-  temperature: number
+  temperature?: number
 }): CallModel {
-  return async (request) => streamAnthropicMessage({
-    ...request,
-    client: options.client,
-    model: options.model,
-    maxTokens: options.maxTokens,
-    temperature: options.temperature,
-  })
+  return async (request) => {
+    const stream = options.client.messages.stream(
+      buildMessageParams(request, options),
+      { signal: request.signal },
+    )
+    stream.on('text', request.onTextDelta)
+    const message = await stream.finalMessage()
+
+    return {
+      content: message.content,
+      stop_reason: message.stop_reason,
+      usage: readUsage(message.usage),
+    }
+  }
 }
 
 export function createAnthropicCountInputTokens(options: {
@@ -649,44 +690,43 @@ export function createAnthropicCountInputTokens(options: {
       system: request.system,
       messages: request.messages,
       tools: request.tools,
-      cache_control: {
-        type: 'ephemeral',
-        ttl: '5m',
-      },
     }, { signal: request.signal })
     return result.input_tokens
   }
 }
 ```
 
-把 `nodeEnv` 从对象字面量改成普通的构造函数，可以指定 cwd 和子进程环境。所有相对路径都先解析到 attempt workspace 下，Bash 也用这个 cwd：
+把 `createNodeEnv` 扩展为可指定 cwd 和子进程环境。所有相对路径都先通过 `absolutePath` 解析到 attempt workspace 下，Bash 也共用同一个 `absoluteCwd`：
 
 ```ts title="src/env.ts"
 export function createNodeEnv(options: {
   cwd: string
   processEnv: NodeJS.ProcessEnv
 }): ExecutionEnv {
+  const absoluteCwd = path.resolve(options.cwd)
   const resolvePath = (file: string) =>
-    path.resolve(options.cwd, file)
+    path.resolve(absoluteCwd, file)
 
   return {
+    cwd: absoluteCwd,
+    absolutePath: resolvePath,
     readFile: (file, signal) =>
       readFile(resolvePath(file), { encoding: 'utf8', signal }),
     writeFile: (file, content, signal) =>
       writeFile(resolvePath(file), content, { signal }),
-    listFiles: async (directory) => {
+    listFiles: async (directory, signal) => {
       // 保持原有 readdir + DirectoryEntry 映射，只把路径换成 resolvePath(directory)。
-      return await listDirectory(resolvePath(directory))
+      return await listDirectory(resolvePath(directory), signal)
     },
     exec: (command, signal) =>
       execShell(command, {
-        cwd: options.cwd,
+        cwd: absoluteCwd,
         env: options.processEnv,
         signal,
       }),
     execFile: (file, args, signal) =>
       execProgram(file, args, {
-        cwd: options.cwd,
+        cwd: absoluteCwd,
         env: options.processEnv,
         signal,
       }),

@@ -285,9 +285,9 @@ export function getCurrentTime(input: unknown): string {
   return formatter.format(now)
 }
 ```
-在工具函数中，我们还需要手动确认 args.time_zone 是 string 而非 unknown ，然后才能安全的传给 new Intl.DateTimeFormat(...)。
-这里使用 JavaScript 内置的 Intl.DateTimeFormat 来处理时区和时间格式。
-new Date() 获取当前时间；timeZone: args.time_zone 指定模型传入的目标时区，例如 Asia/Shanghai；最后调用 .format()，把时间转换成适合直接返回给模型的字符串。
+在工具函数中，我们还需要手动确认 `args.time_zone` 是 `string` 而非 `unknown`，然后才能安全地传给 `new Intl.DateTimeFormat(...)`。
+这里使用 JavaScript 内置的 `Intl.DateTimeFormat` 来处理时区和时间格式。
+`new Date()` 获取当前时间；`timeZone: args.time_zone` 指定模型传入的目标时区，例如 `Asia/Shanghai`；最后调用 `.format()`，把时间转换成适合直接返回给模型的字符串。
 
 ## 先把用到的消息结构写成类型
 
