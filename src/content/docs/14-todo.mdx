@@ -3,17 +3,11 @@ title: '14 · 计划外化：Todo、Plan mode 与 draft'
 description: '用 draft 承载 Todo 与规划模式，让用户先审方案、再按原权限执行，并在 settle 后保存状态'
 ---
 
-第 13 章的 Session 能延续对话，但它只保存 `messages` 和 `usageTotals`。多步任务一长，没做完的步骤可能埋在旧的工具输出里，模型就把它们丢了。
+第 13 章的 Session 能把对话延续到下一次启动，但它只保存 `messages` 和 `usageTotals`。多步任务一拉长，尚未完成的步骤很容易淹没在几十条旧工具输出里，模型做着做着就会漏项。
 
-本章给 `SessionState` 加两个字段：`todos` 和 `planMode`。这也是第一次遇到一个归属问题：工具能修改要持久保存的状态，但这一轮 run 还没提交，改动该算谁的？
+本章给 `SessionState` 增加 `todos` 和 `planMode` 两个字段。这也是我们第一次在架构上碰到“状态归属”问题：工具在单轮运行中途就能修改需要持久化的状态，但在这一轮 `runAgent` 真正结束并落盘之前，这些改动该算在谁头上？
 
-这里手写的 `todo_write` 是一个最小的教学协议，不是照搬当前 Claude Code 对外提供的 API。截至 2026-08-25 的情况是：
-
-- 模型会不会主动使用书面的任务工具，随模型和配置而变。
-- 需要结构化任务追踪时，当前接口以 `TaskCreate`、`TaskUpdate`、`TaskGet`、`TaskList` 为主。
-- `TodoWrite` 是为了兼容保留、或要显式启用的旧接口。
-
-我们仍然选择每次重写完整列表。因为用最少的代码，就能讲清四件事：状态归谁、schema 怎么演进、怎么持久化、怎么做 recitation（把计划重新念给模型听，下文细讲）。[官方迁移说明](https://code.claude.com/docs/en/agent-sdk/todo-tracking)
+这里实现的 `todo_write` 是一套最小教学协议，每次提交完整列表，而不是照搬 Claude Code 当前对外的 `TaskCreate` / `TaskUpdate` / `TaskGet` / `TaskList` 接口族（`TodoWrite` 在官方工具集里已退居兼容层，参见[官方迁移说明](https://code.claude.com/docs/en/agent-sdk/todo-tracking)）。选择全量覆写而非增量 patch，是因为用最少的代码就能把四件核心机制一次讲透：状态归属、schema 演进、快照持久化，以及如何通过 recitation 让计划持续停留在模型近处。至于这套机制在一组固定任务上究竟能带来多少通过率变化，留到第六部分用对照实验回答。
 
 ## 能力边界与控制流
 
@@ -23,7 +17,7 @@ CLI load JSONL
 
 prompt
   → clone SessionDraft { todos: session.todos, planMode: session.planMode }
-  → 当轮 user 消息回显 draft.todos 与当前 planMode
+  → 当轮 user 消息按需同步当前进度与 planMode
   → runAgent(..., tools + createTodoWriteTool(draft))
   → todo_write.prepare() 校验完整列表与唯一 in_progress
   → execute() 只改本次 draft.todos
@@ -33,47 +27,27 @@ prompt
   → 保存成功后才替换当前 SessionState
 ```
 
-Todo 在本章做三件事：
+Todo 在本章承担三项职责：给 CLI 提供一份可展示的结构化进度、把计划不断推回上下文尾部、让进度跨越轮次与进程重启持续生效。围绕这三项职责，实现上守住以下边界：
 
-1. 给 CLI 一份能显示出来的结构化进度。
-2. 把计划重新写到上下文的末尾。
-3. 让进度在下一个 prompt 和重启后继续有效。
+- Todo 绑定本轮运行的临时副本 `SessionDraft`，既不直接改写已提交的 `SessionState`，也不用模块级全局数组。
+- 条目状态只接受 `pending | in_progress | completed`，且同时最多允许一个 `in_progress`。这两条不变量由运行时强校验，工具 description 只负责提示模型何时更新。
+- 当前列表始终放在显式 cache breakpoint 之后的动态消息区，不触碰稳定 system 前缀；每次调用 `todo_write` 时，tool result 也会回显完整列表。
+- 快照中必须显式包含合法的 `todos` 和 `planMode`，缺失或类型错误直接拒绝恢复，不用默认值静默兜底。
+- `done`、`max_turns`、`aborted` 和 `failed` 四种结束路径按同一条 settle 规则落盘已完成的 Todo 更新；落盘失败则不推进内存里的 `SessionState`。
 
-它**不是**效果结论。它能不能提高一组固定任务的成功率，要到第六部分用 eval 来比较。不能拿一次开关演示就说“显著提升”。
+### Recitation：让计划回到模型眼前
 
-本章守住这些边界：
+如果 `todo_write` 只改写内存里的 `draft.todos`、然后向模型返回一句轻飘飘的 `"updated"`，模型在接下来的轮次里依然看不见计划长什么样；反过来，如果下一轮 prompt 不把已保存的列表带进上下文，JSONL 持久化就只是存给宿主程序自己看的，对模型没有任何约束力。
 
-- Todo 绑定本次 run 的 `SessionDraft`（本轮的临时副本），不直接修改已提交的 `SessionState`，也不用模块级数组。
-- 状态只能是 `pending | in_progress | completed`，并且“最多一个 `in_progress`”。这两条由运行时代码校验；工具的 description 只负责告诉模型什么时候该更新。
-- `todo_write` 每次提交完整列表。不加 Manager，不加独立的状态机，也不加增量 patch 协议。
-- 当前列表放在显式 cache breakpoint **之后**的当轮 user 消息里；每次更新时，tool result 也会把完整列表回显一遍。
-- 快照里必须有 `todos` 和 `planMode`。缺了或类型错了就拒绝，不能用默认值或回退悄悄糊过去。
-- `done`、`max_turns`、`aborted` 和 `failed` 四种结束方式，都按同一条 settle 规则提交已经完成的 Todo 更新。保存失败，就不替换当前状态。
+因此计划回显分两步闭环：本轮之内，`todo_write` 的 tool result 直接返回完整列表，让最新计划出现在上下文最末端；跨轮恢复时，CLI 从已落盘的 `SessionState` 克隆新的 `draft`，并在构造输入时把最新进度同步给模型。
 
-### recitation 不是“存在内存里”
+如果同一轮运行中途触发了第 12 章的 compaction，`todo_write` 的输出还会作为已结算的工具事实进入 `CompactionDetails`。常规工具摘录的上限是 800 字符，为了防止计划被腰斩，本章单独给 `todo_write` 放宽到 4,000 字符——配合工具入口处对总条数和单条长度的限制，整张列表一定能完整放进去。
 
-先看两种不够的做法：
+### 先审方案，再放开写入
 
-- 如果工具只改 `draft.todos`，然后返回一句 `updated`，模型在本轮接下来看不到计划内容。
-- 如果下一次 prompt 的输入也不带 todos，那持久化只是给程序看的，模型看不到。
+输入“重构价格计算”时，用户往往只想先看看修改思路。光有 Todo 只能让模型把步骤列出来，拦不住它在下一秒直接调用 `edit_file` 改代码。为此还需要一道由用户掌控的模式开关：`/plan` 进入规划模式，`/plan off` 切回普通模式。
 
-所以这里分两步：
-
-1. tool result 返回完整列表，让计划重新出现在最新的一条消息里。
-2. 保存成功后，下一次 prompt 从 Session 克隆出新的 draft，并把列表放进当轮的 user 消息。
-
-如果同一个 run 里发生了 compaction，`todo_write` 的完整结果会作为已经 settle 的工具事实，进入 `CompactionDetails`。通用摘录的上限是 800 字符，为了不被截断，本章给它单独一个 4,000 字符的上限。Todo 工具本身限制了条数和每一项的长度，保证完整列表放得下。这是为当前这种数据形状付的最小成本，不是一个通用的 memory 框架。
-
-### 先看方案，再决定要不要改
-
-你输入“重构价格计算”，可能只是想先看看打算怎么改。Todo 会列出步骤，但拦不住 agent 紧接着就去改文件。
-
-所以还需要一个由用户控制的开关：
-
-- `/plan`：开始规划。
-- `/plan off`：回到普通模式。
-
-下面是本章 CLI 的交互示意。方案文本是固定的样例，不是真实模型的验收日志；工具名、确认问题和状态提示，都和后面的代码一致。中间的文件调查省略了，只看审批这一段：
+下面是一段固定交互示意，省略了中间的仓库调查，只看提交方案与审批这一段：
 
 ```text title="plan-review"
 you> /plan
@@ -90,7 +64,7 @@ Approve this plan? [y/N] n
 tool_error> Plan not approved. Keep planning; explain what needs revision.
 ```
 
-按 `n` 之后，仍然在规划模式。你可以继续输入修改意见，让模型再交一份方案。下次看到同一个确认问题时输入 `y`，结果如下（省略了前面展示方案的部分）：
+输入 `n` 拒绝后，会话依然停留在规划模式，用户可以继续补充修改意见，让模型重新提交方案。等下一轮再次看到确认提示并输入 `y` 时，交互如下：
 
 ```text title="plan-accept"
 Approve this plan? [y/N] y
@@ -101,64 +75,38 @@ tool_result> User approved this plan:
 Plan mode exited. Normal tool approval rules still apply.
 ```
 
-这里的同意只针对方案。之后写文件时，仍然会出现第 08 章的工具审批。
+这里的批准只针对方案本身，不等于给后续文件修改签发免检金牌；退出规划模式后，`write_file`、`edit_file` 和 `bash` 依然走第 08 章的工具审批。
 
-模型也可能调查完就直接回答，根本不调用 `exit_plan_mode`。这时不用催它补一个工具调用。等这一轮结束，用户自己关掉就行。从保存的规划会话恢复之后，也是一样：
+模型也有可能调查完直接用纯文本回答，压根没调用 `exit_plan_mode`。遇到这种情况不必强求它补一次工具调用，等这一轮结束回到提示符后，用户随时可以手动关闭（从历史规划会话恢复后同理）：
 
 ```text title="plan-off"
 you> /plan off
 plan> disabled; normal tool approvals still apply
 ```
 
-`/plan off` 不代表用户批准了哪一份方案，也不会自动开始修改。它只是把控制权交还给用户，下一条任务按普通权限执行。
+`/plan off` 只在两轮之间生效——如果当前轮正在运行，先按 Ctrl+C 中断回到提示符再切换。它不代表批准了某份方案，也不会自动触发代码修改，只是把会话切回普通权限模式。
 
-这个命令在两轮之间处理。如果正在运行，先按 Ctrl+C，等回到输入提示符再切换。
+### 业界参照与最小取舍
 
-### 两款产品给了什么参照
+对比 Codex 公开源码（核对提交 `d6489472`）与 Claude Code 官方文档，两款产品都支持先规划后执行，但与 runtime 的接法各有侧重：
 
-截至 2026-09-08，两款产品都允许用户自己离开规划模式，但它们和 runtime 的接法不一样：
-
-| 问题 | Codex 公开实现 | Claude Code 官方说明 |
+| 维度 | Codex 公开实现 | Claude Code 官方文档 |
 |---|---|---|
-| 谁能切换 | CLI 用户在空闲时用 Shift+Tab 切换 Plan / Default；`/plan` 进入规划 | 用户用 Shift+Tab 进出；模型还可以调用 EnterPlanMode / ExitPlanMode |
-| 怎样交方案 | 模型输出 `<proposed_plan>`，客户端展示执行选项 | ExitPlanMode 提交方案并请求审批 |
-| 同意后发生什么 | 客户端携带 Default 模式提交“实施方案”的新请求 | 按用户选项切回逐次审批或其他权限模式 |
+| 谁能切换 | 用户空闲时用 Shift+Tab 切换 Plan / Default，或输入 `/plan` | 用户用 Shift+Tab 进出；模型也可调用 `EnterPlanMode` / `ExitPlanMode` |
+| 如何提交方案 | 模型输出 `<proposed_plan>`，客户端渲染执行选项 | 模型调用 `ExitPlanMode` 提交方案并触发审批 |
+| 批准后怎样执行 | 客户端切回 Default 模式并发起“实施方案”的新请求 | 按用户所选权限模式放开后续工具调用 |
 
-Codex 这里核对的是公开源码的提交 `d6489472f3c15e87d2d7763a5fde033545c530f8`。它的模式切换由客户端状态驱动，不能说成是用 Enter/Exit 两个工具实现的。[切换与请求状态](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/settings.rs#L672)、[执行方案的选项](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/plan_implementation.rs)、[规划模板](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/collaboration-mode-templates/templates/plan.md)
+（Codex 的客户端状态切换可对照其 [`settings.rs`](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/settings.rs#L672)、[`plan_implementation.rs`](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/tui/src/chatwidget/plan_implementation.rs) 与 [`plan.md` 模板](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/collaboration-mode-templates/templates/plan.md)；Claude Code 的公开行为见[权限模式文档](https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode)、[工具参考](https://code.claude.com/docs/en/tools-reference)以及宿主侧的 [SDK 权限接口](https://code.claude.com/docs/en/agent-sdk/permissions)。）
 
-Claude Code 的切换行为见[权限模式文档](https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode)，工具入口见[工具表](https://code.claude.com/docs/en/tools-reference)。这些是官方公开的行为，不是对它完整内部源码的还原。
+本书只抽取最核心的闭环：用户能用命令开关，模型能提交方案，宿主程序负责交互确认。规划模式开启期间，执行前的 `beforeToolCall` 钩子会拦下所有带 `approval` 属性的调用（包括 `write_file`、`edit_file`、`bash` 以及后续章节接入的 MCP 工具），只放行 `read_file`、`grep`、`todo_write` 和只读子 agent。这比允许部分只读 shell 命令的商业产品更保守，但省去了维护命令分类器的复杂度。
 
-Agent SDK 还提供了 `setPermissionMode()`，由宿主程序改变之后工具请求的权限模式。但 SDK 的回调路径，不能直接当成 CLI 的全部实现。[SDK 权限接口](https://code.claude.com/docs/en/agent-sdk/permissions)
+### 切换模式时不换工具表
 
-本书只取其中最小的一组能力：
+进入规划模式后，`write_file` 等写工具依然保留在发给模型的 `tools` 定义里；模型一旦误调，`beforeToolCall` 会直接返回“当前处于规划模式”的错误，不会真的触碰磁盘。这样做既不必维护两套工具表，更保住了请求最前面的 Prompt Cache 前缀。Claude Code 团队在[缓存实践总结](https://claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything)与[缓存文档](https://code.claude.com/docs/en/prompt-caching#changing-permission-mode)中也专门强调过同一原则：保持工具表恒定，用工具调用和追加消息来表达模式切换，从而避免整段历史缓存失效（当然，如果切换模式的同时换了底层模型，缓存依然会重建）。
 
-1. 用户能开关。
-2. 模型能提交方案。
-3. 宿主程序负责确认。
+普通模式下不向请求注入任何多余提示；只有当用户从开启切回关闭时，才在消息流里补一条一次性通知，免得模型顺着上文里的“正在规划”继续观望（类似 Codex 在 [`collaboration_mode.rs`](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/core/src/context/world_state/collaboration_mode.rs#L120) 中仅在模式快照变化时注入差异片段的做法）。
 
-模式开着时，执行前的 hook 会阻止所有带 `approval` 的调用，包括 `write_file`、`edit_file`、`bash`，以及后面章节的 MCP。`read_file`、`grep`、`todo_write` 和只读的子 agent 工具仍然能用。
-
-这个限制比两款产品都保守。它们允许一部分用于调查的命令，而我们暂时不做命令分类器。
-
-### 切换时不换工具表
-
-进入规划模式后，`write_file` 仍然在发给模型的工具表里。如果模型调用它，执行前的 hook 会返回“正在规划”的错误，文件不会被改动。这样就不用为两种模式维护两套工具定义。
-
-这样做也保住了请求前缀。Claude Code 团队明确写过他们的做法：
-
-- 规划模式保留工具表。
-- 用 EnterPlanMode / ExitPlanMode 表示状态切换。
-- 把新的指令加进对话。
-
-所以模式切换本身不需要重建整段缓存。但如果同时换了模型，缓存仍然会失效。[团队的实现说明](https://claude.com/blog/lessons-from-building-claude-code-prompt-caching-is-everything)、[缓存文档](https://code.claude.com/docs/en/prompt-caching#changing-permission-mode)
-
-模式关着时，普通请求不加任何模式提示。用户从开启切到关闭时，只追加一次通知，免得模型还照着历史里的“正在规划”继续等。
-
-Codex 的上下文实现也会比较模式快照，没变化就不生成新的模式片段。本书只借用“变化时才通知”这个思路，不照搬它的上下文系统。[模式差异注入](https://github.com/openai/codex/blob/d6489472f3c15e87d2d7763a5fde033545c530f8/codex-rs/core/src/context/world_state/collaboration_mode.rs#L120)
-
-模式保存在 Session 里。拒绝方案或者取消这一轮，都不会偷偷替用户把它关掉；用户随时可以在下一次输入时用 `/plan off` 关闭。
-
-和 Todo 一样，工具改动的模式在这一轮结束后才保存。如果进程在这一轮中途崩溃，还没提交的变化仍然不保证能恢复。
+模式状态与 Todo 一样保存在 `SessionState` 里：拒绝方案或按 Ctrl+C 取消本轮不会偷偷替用户关掉规划模式；工具在单轮中途对 `draft.planMode` 的修改，同样要等本轮结束、快照落盘成功后才正式生效。
 
 ## 完整代码增量
 
@@ -1033,33 +981,15 @@ npm run dev
 - **旧 JSONL 没有 `todos` 导致升级后无法恢复**。不迁移旧快照；缺字段的完整记录明确失败，用户须从新会话开始。
 - **`todos` 类型错误被 `as SessionState` 带进 runtime**。字段非法时当前完整快照直接失败；未知字段仍忽略。
 
-现在主 agent 有了明确的计划。[下一章](/15-subagents)把长时间的代码调查交给一个上下文全新的只读 explorer。
-
-## 章末修正：不同动态状态要分开做 diff
-
-Todo 不再拼进每轮都重发的 runtime 文本。现在分开处理：
-
-- 项目指令和运行时信息，仍然由 `ContextSnapshot` 比较。
-- Todo 由 `settleSession` 比较本轮 draft 和已提交状态，只在有变化时追加一条 `todoContextMessage`。
-- 压缩时，`readPinned` 从当前 draft 重建 Todo 消息和模式消息。
-
-这样既不改写稳定的 system，也不会每个 prompt 都重发同样的列表。
-
 ## 从切换模式到保存进度：当前代码的顺序图
 
-先分清三种状态：
+收尾前把散落在内存与磁盘里的几类动态状态理清：
 
-1. `session.planMode` 和 `session.todos` 会写进 JSONL，重启后恢复。
-2. 普通工具审批的“本会话总是允许”，只存在 CLI 进程里的 `allowedForSession` 集合中，重启后要重新确认。
-3. Todo 的 `content` 由模型在普通的 `todo_write` 工具调用里，通过 `input.todos` 给出。程序校验整张列表后才接受，不替模型判断一项工作是不是真的做完了。
+1. **持久化会话状态**：`session.planMode` 和 `session.todos` 随每次结算写入 JSONL，进程重启后原样恢复。在仓库的完整参考实现中，这两项状态还与项目/环境信息拆开了差异比较——`ContextSnapshot` 继续单独比对项目指令与运行时环境，Todo 则在结算（`settleSession`）时对比本轮 `draft` 与已提交列表，只在发生变化时追加一条独立的 `todoContextMessage`（发生 compaction 时则由 `readPinned` 从当前 `draft` 现场重建 Todo 与模式消息），既不触碰稳定的 `system` 前缀，也不会每轮重复发送没变过的列表。
+2. **仅驻留当次进程的权限记忆**：第 08 章工具审批里的“本会话总是允许”只保存在 CLI 进程内存的 `allowedForSession` 集合里，重启后需要重新确认。
+3. **模型填写的计划文本**：Todo 各条目的 `content` 与状态变化全部由模型通过普通的 `todo_write` 工具调用给出；宿主程序只校验列表结构与唯一 `in_progress` 约束，不替模型判断某项工作在现实中是否真正做完。
 
-Plan mode 也没有专用的模型 API block：
-
-- CLI 用 `SessionState.planMode` 保存实际的开关。
-- 用普通的 user 消息告诉模型当前的模式。
-- 模型通过普通的 `tool_use` block 调用 `enter_plan_mode` 或 `exit_plan_mode`。
-
-真正挡住写入的，是工具执行前读取 draft 的 `beforeToolCall`，而不是那条提示文本。
+Plan mode 同样没有借用任何特殊的模型 API 字段：CLI 用 `SessionState.planMode` 记录真实开关，用普通 `user` 消息通知模型，模型再通过普通的 `tool_use` 调用 `enter_plan_mode` 或 `exit_plan_mode`。真正把危险写入拦在门外的，不是消息里的那句提示文本，而是每次工具执行前读取 `draft.planMode` 的 `beforeToolCall` 钩子：
 
 ```text
 用户                    CLI / 当前 Session             runAgent / 工具              JSONL
@@ -1090,6 +1020,6 @@ Plan mode 也没有专用的模型 API block：
  │                       │ next 替换当前 session        │                        │
 ```
 
-模型调用 `exit_plan_mode` 时，工具还会在 `execute` 里展示方案，并请求宿主程序确认。拒绝的话，就保持 `draft.planMode = true`。确认退出只是去掉规划限制，之后的写入仍然走上图里的普通工具审批。
+模型调用 `exit_plan_mode` 时，工具在 `execute` 内把方案打印给用户确认：拒绝则保持 `draft.planMode = true`，批准则解除规划拦截（后续写入照走常规工具审批）。用户输入 `/plan off` 时则无需经过模型，直接在两轮之间构造并落盘新快照；任何一次快照写入失败，CLI 都会停止推进内存中的 Session 并中止后续输入。
 
-用户输入 `/plan off` 时，和 `/plan` 一样，在两次 run 之间直接构造并保存新的 Session，不用等模型调用退出工具。任何一份快照保存失败，CLI 都不替换当前的 Session，也不再接受下一轮输入。
+现在主 agent 有了明确且可持久化的计划机制。[下一章](/15-subagents)我们把耗时的全仓调查派给一个上下文全新的只读子 agent。

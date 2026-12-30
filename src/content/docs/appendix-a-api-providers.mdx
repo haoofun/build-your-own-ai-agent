@@ -1,32 +1,151 @@
 ---
 title: '附录 A · API 提供商与格式'
-description: '本书用 Anthropic Messages 格式；OpenAI 兼容端点、OpenRouter、DeepSeek 的取 key 与切换方式'
+description: '本书为什么选用 Anthropic Messages 协议，以及官方直连、OpenRouter、DeepSeek 与本地桥接网关的配置和兼容排障。'
 ---
 
-正文使用 Anthropic Messages API。第 01 章先用官方端点发一条请求，之后可以按各平台的兼容文档调整。
+全书正文默认使用 **Anthropic Messages API**。做这个选择纯粹出于教学上的直观性：把协议摊开看时，它离“agent loop = 不断往 `messages` 数组里追加内容并重发”这个心智模型最近。如果你在国内网络环境，或者手头只有 OpenRouter、DeepSeek 等平台的账号，同样可以通过它们的 Anthropic 兼容端点跑通本书代码。
 
-## 两种请求格式
+## 两种主流协议长什么样
 
-市面上的 LLM API 大致是两种「形状」：
+目前市面上的大模型接口主要分两大流派。假设模型决定调用一次 `get_current_time`，两边在线上传输的消息结构差别很直接。
 
-- **Anthropic Messages 格式**：一段对话是一个 `messages` 数组，每条消息的 `content` 是一串**有类型的 block**——`text`、`tool_use`、`tool_result`。模型要调工具，就在 assistant 消息里放一个 `tool_use` block（`input` 是一个**真正的 JSON 对象**）；你执行完，把一个 `tool_result` block 放进下一条 user 消息。loop 就是「把这个数组重发一遍」。
-- **OpenAI Chat Completions 格式**：工具调用挂在 assistant 消息的 `tool_calls` 字段上，函数参数是**被 JSON 字符串化的字符串**（用前要先 `JSON.parse`）；工具结果要另起一条 `role: "tool"` 的消息，靠 `tool_call_id` 和调用对应。
+在 **Anthropic Messages** 格式里，每条消息的 `content` 都是一个带类型的 block 数组。模型发起调用，就是在 `assistant` 消息里放一个 `tool_use` block，`input` 直接是解析好的 JSON 对象；客户端执行完，在下一条 `user` 消息里塞回一个 `tool_result` block：
 
-同一次工具往返，可以用这两种结构表达。具体支持的字段随平台和模型而异。
+```json
+[
+  {
+    "role": "assistant",
+    "content": [
+      { "type": "text", "text": "我来查一下上海当前时间。" },
+      {
+        "type": "tool_use",
+        "id": "toolu_01A",
+        "name": "get_current_time",
+        "input": { "time_zone": "Asia/Shanghai" }
+      }
+    ]
+  },
+  {
+    "role": "user",
+    "content": [
+      {
+        "type": "tool_result",
+        "tool_use_id": "toolu_01A",
+        "content": "2026-12-29 14:30:00 CST"
+      }
+    ]
+  }
+]
+```
 
-### 为什么本书选 Anthropic 格式
+而在 **OpenAI Chat Completions** 格式里，工具调用被单独挂在 `assistant` 消息顶层的 `tool_calls` 字段上，参数 `arguments` 是一段**被二次序列化的 JSON 字符串**（执行前还得自己 `JSON.parse`，模型输出截断时还会解析报错）；工具执行结果则必须拆成专门的 `role: "tool"` 消息回传：
 
-纯粹是**教学心智负担**的考量，不是优劣之争：
+```json
+[
+  {
+    "role": "assistant",
+    "content": "我来查一下上海当前时间。",
+    "tool_calls": [
+      {
+        "id": "call_01A",
+        "type": "function",
+        "function": {
+          "name": "get_current_time",
+          "arguments": "{\"time_zone\":\"Asia/Shanghai\"}"
+        }
+      }
+    ]
+  },
+  {
+    "role": "tool",
+    "tool_call_id": "call_01A",
+    "content": "2026-12-29 14:30:00 CST"
+  }
+]
+```
 
-- `tool_use` / `tool_result` 是 content 里**显式的 block**，「agent loop = 重发整个 messages 数组」这句话能一字不差地对应到代码，不必先理解「assistant 消息 + 另一条 tool 消息 + id 关联」三件套。
-- 工具输入是结构化的 JSON 对象，而不是「字符串里再套一层 JSON」，少一次 parse、少一层「藏在字符串里的协议」。
-- 后面的错误处理、流式、子 agent 都建立在这套 block 模型上，概念自始至终一致。
+两者表达的能力等价，但教学时用 Messages 格式能少掉“字符串里套 JSON”的二次解析噪音，后面讲错误回传（`is_error: true`）、流式块拼接和历史压缩切点时，所有数据也都统一收拢在 `user ↔ assistant` 交替的 block 数组里。
 
-## 获取 API key
+## 各平台接入配置
 
-- **Anthropic**。第 01 章使用 `https://api.anthropic.com/v1/messages`。[Claude Console 的 API keys](https://platform.claude.com/settings/keys)
-- **OpenRouter**。兼容端点是 `https://openrouter.ai/api/v1/messages`，使用 OpenRouter 的 key、模型 ID 和认证头。[Messages API 文档](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages)
-- **DeepSeek**。兼容端点的 SDK base URL 是 `https://api.deepseek.com/anthropic`。[Anthropic 兼容文档](https://api-docs.deepseek.com/guides/anthropic_api/)
-- **OpenAI 兼容端点**。如果服务只提供 Chat Completions，需使用能接收 Messages 请求的网关，或自己实现模型适配层。
+参考实现 `code/` 通过环境变量 `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`（可选）以及命令行参数 `--model` 控制连接目标，你可以直接把配置写在工作目录或 `code/.env` 文件中。
 
-直接使用 `fetch` 或 `curl` 时，换成提供商文档里的完整 URL、认证头和模型 ID。使用最终参考 CLI 时，可通过 `ANTHROPIC_BASE_URL` 指定 SDK base URL，使用 `--model` 指定模型。先验证一次文本请求，再试工具调用、流式和 token 计数。兼容端点对后几项的支持程度可能不同。
+### 1. Anthropic 官方直连
+
+在 [Claude Console](https://platform.claude.com/settings/keys) 创建 API key，默认无需配置 `ANTHROPIC_BASE_URL`：
+
+```bash title=".env"
+ANTHROPIC_API_KEY=sk-ant-api03-...
+```
+
+```bash
+npm run dev
+# 或指定其他模型，例如 Sonnet：
+npm run dev -- --model claude-sonnet-4-5
+```
+
+### 2. OpenRouter（Anthropic 兼容端点）
+
+OpenRouter 原生暴露了兼容 Anthropic SDK 的入口（详见 [OpenRouter Anthropic Messages 文档](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-messages)）。注意 SDK 会自动在 `baseURL` 后面拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 填到 `/api` 这一层即可（若在前四章手写裸 `fetch`，完整请求 URL 则写 `https://openrouter.ai/api/v1/messages`）：
+
+```bash title=".env"
+ANTHROPIC_API_KEY=sk-or-v1-...
+ANTHROPIC_BASE_URL=https://openrouter.ai/api
+```
+
+启动时通过 `--model` 传入 OpenRouter 的模型标识：
+
+```bash
+npm run dev -- --model anthropic/claude-haiku-4.5
+```
+
+### 3. DeepSeek（Anthropic 兼容端点）
+
+DeepSeek 官方提供了直接对接 Anthropic SDK 的兼容层（详见 [DeepSeek Anthropic API 指南](https://api-docs.deepseek.com/guides/anthropic_api/)），国内直连延迟低、单价便宜，很适合跑前中期章节的循环与工具实验：
+
+```bash title=".env"
+ANTHROPIC_API_KEY=sk-...
+ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+```
+
+```bash
+npm run dev -- --model deepseek-chat
+```
+
+### 4. 纯 OpenAI 协议平台或本地模型
+
+如果你手头的服务只提供 OpenAI Chat Completions 接口（例如本地跑的 Ollama / vLLM，或其他云厂商端点），有两种接入思路：
+
+- **挂一层本地协议转换网关**：使用 LiteLLM Proxy 或 `claude-code-router` 等轻量本地转发服务，在本地暴露 Anthropic Messages 接口，背后转译到任意 OpenAI 兼容模型，这样无需改动书中一行源码。
+- **替换 `src/model.ts`**：第 05 章之后，全书只有 `src/model.ts` 接触 `@anthropic-ai/sdk`，`runAgent` 只依赖抽象好的 `CallModel` 与 `CountInputTokens` 函数签名。自己写一个百行左右的适配器把 block 数组映射过去，也是检验是否吃透前五章的好练习。
+
+## 动手前的 10 秒连通性自检
+
+切换到非官方端点时，建议在跑 agent 代码前先用一条带 `tools` 的最小 `curl` 探路，确认认证头、模型名和工具调用格式都通了，再进 TypeScript 排错（把下面的 URL 和变量换成你选用的平台）：
+
+```bash
+curl "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}/v1/messages" \
+  -H "content-type: application/json" \
+  -H "x-api-key: $ANTHROPIC_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "claude-haiku-4-5",
+    "max_tokens": 256,
+    "tools": [{
+      "name": "ping",
+      "description": "Connectivity check",
+      "input_schema": { "type": "object", "properties": {} }
+    }],
+    "messages": [{ "role": "user", "content": "Call the ping tool." }]
+  }'
+```
+
+只要返回的 JSON 里出现了 `"stop_reason": "tool_use"` 和对应的 `"type": "tool_use"` 块，第 01–09 章的核心能力就能顺畅跑起来。
+
+## 第 10 章之后的第三方兼容注意事项
+
+如果你使用的是第三方兼容网关而非 Anthropic 官方直连，读到第三部分（第 10–12 章）时需要留意三处协议细节差异：
+
+1. **`count_tokens` 接口未实现（404 / 400）**：从第 10 章起，发主请求前会调用 `client.messages.countTokens()`（对应 `POST /v1/messages/count_tokens`）预估上下文水位。部分兼容代理只实现了 `/v1/messages`，没实现计数端点。遇到这类 404 报错时，可以在 `createAnthropicCountInputTokens` 里捕获不支持的错误，降级为按 JSON 序列化字节数粗估（例如 `Math.ceil(Buffer.byteLength(JSON.stringify(request)) / 3.5)`），让压缩触发器继续工作。
+2. **`cache_control` 的 `ttl` 字段兼容性**：第 11 章开启了显式缓存断点 `cache_control: { type: 'ephemeral', ttl: '5m' }`。少数旧版转发网关不认识 `ttl` 子字段会报参数校验 400，删掉 `ttl: '5m'` 只保留 `{ type: 'ephemeral' }`（或对不支持缓存的模型直接去掉 `cache_control`）即可；同时非 Anthropic 模型的响应 `usage` 可能不返回 `cache_read_input_tokens`，读数为 `0` 属于平台未提供对应指标，不是你的缓存前缀拼错了。
+3. **`/cost` 费用估算基准**：CLI 内置的 `/cost` 命令按仓库锁定的 Claude Haiku 4.5 官方单价计算美元开销。用 `--model` 切换到 Sonnet、DeepSeek 或其他第三方模型时，token 统计依然来自服务端真实返回值，但单价需按对应平台的计费表自行换算。

@@ -3,17 +3,9 @@ title: '19 · MCP 接入 Runtime：命名、成本与失败隔离'
 description: '用官方 MCP SDK v2 把真实 stdio Tools 原子并入现有 Tool Map，同时保住权限、错误、取消、缓存与进程清理边界'
 ---
 
-第 18 章的 client 能握手、翻页和调用，但它还只是一个独立的 probe。
+第 18 章的手写 client 已经能完成握手、翻页和调用，但它还只是一支独立脚本。如果图省事，直接在 CLI `main()` 开头连上所有 server、把 `tools/list` 返回的条目一把塞进工具数组，随便遇到一个现实故障就会拖垮整个程序：某个 server 进程没起来、两个 server 暴露了同名工具，或者运行中途连接意外断开。
 
-最省事的接法是：在 `main()` 第一行连上 server，再把 `tools/list` 的结果全部追加进工具数组。看起来接上了。但只要出现下面任何一种情况，整个 runtime 就会跟着出问题：
-
-- 一个 server 起不来。
-- 两个工具名称撞了。
-- 一次调用中途断线。
-
-本章让手写 client 退场，最终实现改用官方 MCP TypeScript SDK v2。我们只把 stdio server 的 Tools 接进现有的 Tool Map。`runAgent` 仍然只看普通的 `Tool`。权限、错误、Abort、事件和截断机制，全部复用。
-
-这也给上一章的定义一个能跑的答案：MCP 统一的是外部能力的供给这一侧，模型这一侧仍是原来的 tool use。`RemoteTool → Anthropic.Tool` 这一步就是协议的边界。`runAgent` 完全不知道一个工具来自本地还是 MCP。
+本章让手写协议客户端退居对照示例，正式实现切到官方 MCP TypeScript SDK v2（`@modelcontextprotocol/client`），通过一层边界适配器把 stdio server 的 Tools 原子并入现有的 Tool Map。核心的 `runAgent` 循环依然只认识普通的 `Tool` 接口——第 08 章的审批、第 09 章的 `AbortSignal`、第 07 章的事件流以及第 10 章的结果截断全部原样复用。这也用代码印证了上一章的定位：`RemoteTool → Anthropic.Tool` 就是协议转换的边界，`runAgent` 根本无需关心一个工具来自本地函数还是远端进程。
 
 ## 能力边界与控制流
 
@@ -38,78 +30,37 @@ CLI finally
   → close 所有已连接 client
 ```
 
-本章新增的不是第二套 tool runtime，而是一层边界适配。它守住这几条规则：
+这层适配器在接入边界上守住七条规则：
 
-- 对模型公开的名称固定为 `mcp__<配置别名>__<远程工具名>`。不用 server 自己报的 `serverInfo.name`。
-- 一个 server 的工具先全部验证，再一次性注册。不能成功一半，又因为冲突停在半张表。
-- 每个 MCP Tool 都带一个结构化的 approval scope（审批范围）。统一的 key 函数用“原始配置别名 + 原始工具名”生成审批记录的键。
-- host 能确定的检查（比如输入是不是对象）放在询问用户之前。完整的 JSON Schema 仍由 server 最终校验。所以 schema 不合法的调用，可能在用户批准之后才被远端拒绝。
-- 协议错误、连接错误和工具自己的 `isError`，模型都能读到。但 `details` 会保留错误来源和 code。
-- 某个 server 启动失败，只跳过这一个。本地工具和其他 server 照常可用。
-- 同一个 run 的 AbortSignal 会传进 `callTool`。CLI 退出时关闭所有连接。
+- 暴露给模型的工具名统一编码为 `mcp__<配置别名>__<远程工具名>`，只信任本地配置里的别名，不采信 server 自报的 `serverInfo.name`。
+- 单个 server 的所有工具先在临时表里完成名称与 schema 校验，全部通过后才整批注册，绝不留下注册了一半的残表。
+- 每个 MCP 工具都携带结构化的 `approval` 范围，审批存储键由“原始配置别名 + 原始工具名”唯一定位。
+- 宿主能前置判断的基础校验（例如参数是否为 JSON 对象）放在弹窗审批之前；完整的业务 JSON Schema 仍交由远端 server 最终裁决，因此参数不合法的调用有可能在用户放行后才被远端驳回。
+- 协议错误、连接断开与工具自身的 `isError` 都会转成模型可读的错误结果，同时在 `details` 中保留精确的分类与错误码。
+- 单个 server 启动或列表拉取失败时只关闭该连接并打印警告，本地工具与其余 server 照常工作。
+- 当前轮次的 `AbortSignal` 一路传入 `callTool`，CLI 退出时在 `finally` 中统一回收所有已连接客户端。
 
-明确不做：自动重连、健康检查、热更新、`list_changed`、运行时下架、HTTP / OAuth、Resources、Prompts、server instructions、Roots、Sampling 与 Logging。
+自动重连、健康检查、`list_changed` 动态上下架、HTTP/OAuth 传输以及 Resources / Prompts / Sampling 等特性均不在本章范围内。因此一旦某个 server 在会话中途失联，它的工具定义仍会留在当次会话的工具表里（以免突然改动工具表破坏前缀缓存），后续调用该工具会明确返回 `CONNECTION_CLOSED`。
 
-所以，一个 server 失联后，它的旧工具仍然留在表里。之后再调用，会返回 `CONNECTION_CLOSED`。这是明确划定的边界，不假装已经实现了动态的生命周期管理。
+### 为什么默认协商模式选 `legacy`
 
-### negotiation 默认值是一项产品决策
+SDK v2 提供了三种版本协商策略（详见官方 [protocol-versions 文档](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)）：直接发起 2025 版 `initialize` 的 `legacy`、先发 `server/discover` 探测再按需回退的 `auto`，以及只接受指定新版协议的 modern pin。
 
-SDK v2 支持三种协商模式：
+对于一个每次启动都会在本地拉起子进程的 CLI 来说，默认选 `legacy` 比 `auto` 更稳妥。官方 SDK 文档专门提醒过 `auto` 在 stdio 场景下的两处代价：探测阶段可能额外拉起短命的并列子进程；如果碰上不响应初始化前未知方法的旧版 server，还会干等直到探测超时。只有当用户确实需要对接 `2026-07-28` 之后的 modern server 时，才在该 server 配置里显式写上 `"protocol": "auto"`。
 
-- `legacy`：直接走 2025 版的 `initialize`。
-- `auto`：先探测 `server/discover`，发现对方是 legacy 再退回去。
-- modern pin：只接受指定的新版本。
+### 前缀扩展与尾部扩展的缓存账
 
-本书是一个每次启动都会 spawn 本地进程的 CLI，所以默认设为 `legacy`。
+MCP 工具定义和本地工具拼在一起，排在 Anthropic 请求最前端的 `tools` 字段里。一口气挂载几十个远程工具，一方面会挤占每轮输入预算、增加模型在相似工具间挑错的概率；另一方面也直接牵动 Prompt Cache 的命中边界。
 
-原因不是新规范不重要，而是官方 SDK 明确提醒了两点：
+这里刚好可以和第 17 章的 Skills 做个对照：Skills 扩展的是 `messages` 尾部的行为文本，中途加载时只在对话末尾追加消息，已有的缓存前缀纹丝不动；而 MCP 扩展的是最顶层的 `tools` 前缀——只要工具列表保持恒定，几千 token 的工具定义在首轮写入缓存后，后续轮次都按廉价的 `cache_read` 计费，可一旦中途增删、重排或改动了哪怕一个工具的 description，排在它后面的 `system` 与整段 `messages` 缓存就会全部失效。为此，第 20 章的 `/context` 命令会把 MCP 工具定义带来的 token 增量与最近一次请求的 `cache_creation` / `cache_read` 并排展示，把“占了多少窗口”和“每轮实付多少原价 token”区分清楚。
 
-- stdio 下的 `auto` 可能为了探测，额外启动一个短命的 sibling process（并列的子进程）。
-- 遇到不回应未知“初始化前请求”的 legacy server，还会一直等到探测超时。
+### 远程大输出复用同一道截断防线
 
-需要连 modern server 时，用户要在那一个 server 的配置上明确写 `"protocol": "auto"`。验收要同时覆盖 modern 和 legacy。
-
-这个默认值是按 `@modelcontextprotocol/client@2.4.0` 和 2026-07-28 规范定下来的。以后 SDK 改了默认值，或者 server 生态明显迁移了，应该重新做实验核对。不能把 2026 年的兼容策略当成永远正确。[官方 protocol versions](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)给出了 `legacy` / `auto` / pin 的精确定义。
-
-### 工具表增加的是上下文占用，不一定每轮全价
-
-MCP 的工具定义和本地工具一起，放在 Anthropic 请求前缀的最前面。接进几十个工具，会带来两个影响：
-
-- 每轮的 input 变大，可用的上下文变小。
-- 模型要在更多名字相似的工具里做选择。
-
-占用和费用要分开说：
-
-- 工具列表稳定时，可以进入 prompt cache。之后命中缓存，按 cache-read 的价格算，而不是每轮都按全价 input 算。
-- 但只要增加、删除、重新排序或修改任何一个工具定义，它后面的 system 和 messages 缓存会一起失效。
-
-所以 `/context` 会同时显示两样东西：MCP 定义带来的 token 差值，以及最近一次真实请求的 cache creation / read 字段。不能把“占了几千 token”和“每轮按原价付几千 token”混成一句话。
-
-### 远程结果是截断防线的重要客户
-
-第 10 章用本地 `read_file` 读十万行 fixture，验收分页；通用的 head / tail 截断，另外用一个超长的 fake Tool 验证。但在真实使用里，浏览器快照、大文件读取和查询结果，会让 MCP 成为更常见的超长结果来源。
-
-远程的 `ToolResult.content` 进入 messages 之前，仍然经过同一个 `truncateToolResult`。非文本的原始 block 放进事件的 `details`，供终端诊断，不复制进模型上下文。
-
-这里不先写一个凭空想象的 Playwright 数字。实测验收时必须固定 server 包的版本和页面，记录三组数据：
-
-1. 原始结果的字符数 / 估算 token。
-2. 截断后的字符数 / 估算 token。
-3. 最终送进下一次模型请求的 tool result。
-
-阈值统一由第 10 章管。MCP adapter 不能另搞一套裁剪策略。
+第 10 章我们只用本地十万行文本和合成超长工具测试了分页与首尾截断；接入 MCP 之后，网页 DOM 快照、数据库查询结果或大目录列表往往才是超长输出的主力。远程返回的 `ToolResult.content` 在写入 `messages` 前，原封不动经过同一个 `truncateToolResult`（阈值统一归第 10 章管理，MCP 适配层不另设裁剪参数）；图片等非文本原始 block 则留在事件的 `details` 字段供终端诊断，不塞进模型上下文。
 
 ## 完整代码增量
 
-在 agent 实现包里安装正式的 v2 client。
-
-进入本章时，按这几步整理第 18 章的手写代码：
-
-1. 把手写协议实现与探针移到 `examples/mcp-handwritten-client/`，`npm run mcp:probe` 指向新路径以便随时对照复跑。
-2. 测试共用的 `fixtures/mcp/` 保留在项目目录下，同时供给手写探针与自动化测试。
-3. 生产代码 `src/` 里只留 SDK 适配器。
-
-这样既保留了“先手写协议、再切 SDK”的过程证据，也不会在 `src/` 里留下没人 import 的孤儿模块：
+在项目里安装官方 `@modelcontextprotocol/client` v2 包之前，先把第 18 章的手写代码归档整理好，避免 `src/` 里留下无人引用的孤儿模块：
 
 ```text
 examples/mcp-handwritten-client/
@@ -118,18 +69,9 @@ examples/mcp-handwritten-client/
 fixtures/mcp/
 ```
 
-下面这些 SDK v2 能力，都已经对照官方 [protocol-version 说明](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)、[2026-07-28 migration](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/support-2026-07-28.md)和 [v2 upgrade guide](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md)核对过：
+手写协议实现与探针迁入 `examples/mcp-handwritten-client/`（`npm run mcp:probe` 随之指向新路径以便随时对照复跑），测试共用的本地假 server 留在 `fixtures/mcp/` 同时服务于手写探针与自动化测试，`src/` 下只保留正式的 SDK 适配器。
 
-- `getProtocolEra()`。
-- `versionNegotiation`。
-- `serveStdio(..., { legacy: 'reject' })`。
-- 不带 cursor 的 `listTools()` 自动聚合分页，默认上限 64 页。
-
-**对过文档不等于实现验收通过。** 锁定下面的精确包版本后，要同时跑通这三项验证：
-
-1. 真实的 `tsc` 编译。
-2. legacy / modern 两个 fixture。
-3. 一次真实的 stdio 调用。
+下面的实现基于 `@modelcontextprotocol/client@2.4.0`，用到了 `getProtocolEra()`、`versionNegotiation`、`serveStdio(..., { legacy: 'reject' })` 以及不带 cursor 时自动聚合分页（默认上限 64 页）的 `listTools()`（参见官方 [2026-07-28 迁移说明](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/support-2026-07-28.md)与 [v2 升级指南](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md)）。锁定依赖版本后，我们会通过 `tsc` 类型检查、legacy / modern 双夹具测试以及真实 stdio 调用来共同兜底：
 
 ```json title="package.json"
 {
@@ -1010,28 +952,10 @@ void serveStdio(buildServer, { legacy: 'reject' })
 - 只改变 server 返回的顺序，不会改变最终的定义。
 - 修改一个远程工具的 description 或 schema 后，creation 上升。
 
-第三方 server 的工具数量可能随版本变化。所以真实数字记进验收日志，不写进单元测试的 golden（预期结果快照）。
-
-同一份日志里，再记录一次真实的大结果：
-
-1. 锁定 Playwright 或 filesystem server 的版本和输入。
-2. 保存原始的字符数 / 估算 token。
-3. 保存统一截断后的字符数 / 估算 token。
-4. 保存下一次请求里实际出现的 tool result。
-
-它用来证明第 10 章的截断防线扛住了真实的远程结果。现场数字不写成跨版本的 golden。
+第三方 server 的工具数量与网页输出可能随外部版本浮动，因此成本探针与超长输出截断（锁定 Playwright 或 filesystem server 版本，分别记录原始字符/token、经第 10 章 `truncateToolResult` 截断后的字符/token，以及下一轮请求里实际送出的 `tool_result`）的实测数字统一记入当次验收日志，不写死为跨版本的单元测试快照。
 
 ## 已验证的边界
 
 - **早期手写原型把 MCP 启动放在 `main()` 最前，一个 server 连不上就拖垮整个 agent**。per-server connect / list / stage 失败只 warning 并 close；配置解析错误仍 fail-fast。
 - **早期原型在 CLI 用一句 `throw` 把 tool error 与 protocol error 压成同一层**。`tool` / `protocol` / `sdk` / `unknown` details 分类，模型文本也保留不同前缀。
 - **server 自报 name 含斜杠，或 lossy sanitize 造成碰撞**。public name 使用配置 alias；整批 stage 后显式冲突检查，不静默覆盖。
-
-## 章末修正：能力扩展与前缀扩展不是一回事
-
-Skills 扩展的是消息里的行为文本，MCP 扩展的是 tools 前缀。两者的缓存影响完全不同：
-
-- Skills 加载时只在尾部新增内容。
-- MCP 只要增删或重排工具定义，后面的 system / messages 缓存就会失效。
-
-如果把两者都笼统地说成“放进稳定 system”，就会掩盖它们在成本和安全上完全不同的边界。

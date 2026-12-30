@@ -3,86 +3,33 @@ title: '08 · 工具管线、权限与错误'
 description: '让工具声明风险，用 beforeToolCall 在参数有效后放行或阻止，并把失败编码回模型'
 ---
 
-第 07 章已经能看到每次工具调用，但所有调用仍然直接执行。本章把每个工具的执行拆成三步：`prepare → beforeToolCall → execute`。
+到第 07 章为止，工具调用虽然在界面上可见了，但只要模型发出 `tool_use`，代码还是会照单全收立刻执行。这一章把每次工具调用拆成 `prepare → beforeToolCall → execute` 三步管线：先在 `prepare` 里把入参校验干净、冻结待执行的动作并声明所需权限；再交给 `beforeToolCall` 决定放行还是拦截；只有明确放行后才进入 `execute` 真正触碰文件系统或启动 shell。
 
-1. `prepare`：解析参数，并把参数冻结下来。危险工具在这一步返回一个审批请求。
-2. `beforeToolCall`：决定这一次调用能不能继续。
-3. `execute`：只有放行之后才执行，副作用（写文件、跑命令这类会改变外部状态的动作）只在这一步发生。
-
-加上这道关卡后，上一版 `ExecutionEnv` 的一个漏洞也暴露出来了：
-
-- 工具算审批 key 时，用的是进程的 cwd。
-- 执行时，工具却把原始的相对路径交给 env。
-
-两边用的路径基准可能不一样。现在改成由 env 自己固定 `cwd`，并提供 `absolutePath()`。批准的目标和执行的目标，从此用同一个方法解析。
+一加上审批关卡，上一版 `ExecutionEnv` 里一个原本不显眼的漏洞就浮出来了：如果算审批 key 时按当前进程的 `process.cwd()` 解析路径，到了真正执行时工具却把原始相对路径直接丢给底层，两边一旦基准不一致，用户批准的目标和实际改动的就不是同一个文件。因此我们先让 `env` 在创建时锁死自己的 `cwd` 并统一提供 `absolutePath()`，让权限范围计算与实际读写共用同一套路径解析。
 
 ## 能力边界与控制流
 
 ```text
 tool_use.input
-  → tool.prepare(input)       参数错误：ToolResult(error variant)
-  → beforeToolCall(context)  可询问、放行或阻止
-  → prepared.execute(env)    执行错误：ToolResult(error variant)
-  → tool_result 回给模型继续修正
+  → tool.prepare(input)       参数非法：直接返回结构化错误，不打扰用户审批
+  → beforeToolCall(context)   询问、放行或拦截
+  → prepared.execute(env)     放行后才执行，运行期错误同样编码为 ToolResult
+  → tool_result 回传模型，让下一轮自行修正或改换方案
 ```
 
-权限信息跟着 `Tool` 走，loop 不认识 `read_file`、`bash` 这些名字。具体分工是：
+权限语义跟着各个 `Tool` 走，`runAgent` 循环本身完全不用硬编码 `read_file` 或 `bash` 这些工具名：每个需要保护的工具在 `prepare` 阶段交出一份结构化的 `ApprovalScope`，宿主再用 `scope + env` 算出精确的字符串 key。当用户在终端选择“本会话总是允许”时，放行的只是这一个具体路径或这一条在当前 `cwd` 下的完整命令，进程退出后自动失效。
 
-- Tool 声明一个结构化的 scope（这次操作影响的范围）。
-- host 用 `scope + env` 生成一个字符串 key。
-- 用户选“总是允许”时，只记住这一个精确的操作，而且只在当前进程里有效。
+之所以不允许 `beforeToolCall` 在半路篡改工具入参，是因为 `prepare` 已经用原始入参建好了执行闭包和展示给用户看的审批摘要——如果允许钩子偷改参数却不重跑 `prepare`，就会闹出“校验的是 A、用户点头批的是 B、最后落盘执行的是 C”的错位。代码里索性用 `Object.freeze` 锁住 `context` 顶层，并给 `context.input` 传一份 `structuredClone` 副本，彻底断掉原地改参数的念想。
 
-`beforeToolCall` 是执行前的控制点。它和第 07 章那种只负责显示的事件不一样，它能拦住调用。本章只用它来做审批，以后的路径策略也可以接在这个位置。
+### 权限确认拦得住什么、拦不住什么
 
-这不是 sandbox（把程序关在隔离环境里运行的机制），也不承诺能挡住恶意命令。
+在本地跑 coding agent，风险主要来自三处：用户指令表述含糊、模型自己判断失误，或者模型读到的仓库文件与命令输出里夹带了提示词注入（比如某段注释诱导模型去执行一条外部脚本）。在副作用真正落地前卡一道交互审批，能把这三类情况里未经点头的写入和命令执行挡下来；同时要注意它只是交互层的确认门，不是操作系统级的隔离沙箱——比如 `read_file` 因为不改磁盘默认免审，它就没法阻止模型读取工作区里的 `.env`，软链接逃逸或检查与打开之间的极短时间窗（TOCTOU）也需要更底层的路径收容策略才能彻底封死。
 
-本章不允许 hook 改写输入，原因如下：
+### 把拒绝编码成模型看得懂的下一步提示
 
-1. `prepare` 已经根据原始输入，生成了待执行的闭包和审批描述。
-2. context 的顶层用 `Object.freeze` 固定住。
-3. `context.input` 是一份 `structuredClone` 快照。扩展代码就算改了快照内部，prepared call（准备好的调用）也不受影响。
+当用户拒绝一次危险操作时，不能直接抛异常把整个循环炸断，而是要把拒绝原因装进 `is_error: true` 的 `tool_result` 送回给模型。早期原型里我们只回了一句干巴巴的 `Permission denied`，结果模型以为是临时故障，下一轮又原封不动地把同一条 `bash` 命令发了一遍，一直撞满 `maxTurns`。
 
-如果真要支持改参数，新参数必须重新走一遍 `prepare`。否则会出现“校验的是 A、批准的是 B、执行的是 C”的混乱。目前没有这个需求。
-
-### 最小威胁模型：权限是最后一道交互关卡
-
-本章考虑三种出错的来源：
-
-- 用户手滑。
-- 模型判断错。
-- 仓库里的指令或工具输出里藏了 prompt injection（混在文本里、诱导模型执行别的操作的指令）。
-
-要保护的是写文件、执行命令这类副作用。本章不承诺防住：
-
-- 同一台机器上的恶意进程。
-- 内核级的攻击。
-- 读到密钥之后把数据发出去。这个暂时不处理。
-
-一条可能的攻击路径是：
-
-1. 模型读到一段恶意文本。
-2. 文本要求执行某条命令。
-3. 模型发出一个 `bash` 工具调用。
-
-审批能在第 3 步的副作用发生之前停下来。但它不是唯一的防线，更不是 sandbox。更完整的多层防御还包括：工具白名单、workspace 边界、敏感路径规则、网络策略。
-
-从这里也能看出：`read_file` 不用审批，只是因为它不改磁盘。这不等于读任何路径都是安全的。
-
-### `tool_result` 也会影响模型的下一步
-
-拒绝结果里写着 “Do not repeat…”。这句话不只是在说明错误，它会进入下一轮的上下文，引导模型换个计划。
-
-spike（前期的小实验）里出现过一个问题：模型看到 denied，还是原样重试。这句话就是对它的修复。工具结果既是传回事实的通道，也是模型读到的提示词（prompt surface）。
-
-反过来也一样。文件、网页、命令输出里的自然语言，也可能夹带指令。不能因为它来自工具，就自动当成可信内容。
-
-`prepare → beforeToolCall → execute` 这个拆法，还明确带出了一个 TOCTOU 窗口（检查时和使用时之间的空档，目标可能在这段时间被换掉）：
-
-- `env.absolutePath()` 只固定了路径的字面写法。
-- 用户批准的路径字符串，和执行时打开的不一定是同一个文件。
-- symlink 也可能指向 workspace 外面。
-
-本项目把这一点记为已知边界，不假装已经修好。如果要防恶意仓库，需要：限制在 workspace 内访问、制定 `realpath` 和 symlink 规则，甚至用打开后的文件描述符来固定目标文件。
+工具结果表面上是传回客观事实的管道，实际上也是引导模型下一步决策的提示词。我们在拒绝文本里明确加上 `Do not repeat the same blocked action; explain the limitation or choose a safer alternative`，模型看到后就会主动改用 `read_file` / `grep` 等只读工具，或者停下来向用户确认方案。反过来看，外部文件或命令输出里的自然语言同样会借着这条管道进上下文影响模型，所以任何来自工具的文本都不能默认当成可信指令。
 
 ## 完整代码增量
 
@@ -460,6 +407,8 @@ export function prepareBash(
   }
 }
 ```
+
+注意上面 `prepareGrep` 的一个细节：底层调的是系统自带的 `grep -E`，而 macOS（BSD grep）与 Linux（GNU grep）对 `\d`、`\w`、`\s` 等 PCRE 反斜杠简写的行为并不一致，轻则静默搜不到，重则直接报退出码 `2`。因此在导出 `tools` 数组时，我们同步把 `grep` 的 schema 描述收紧为要求使用跨平台通用的 **POSIX ERE**（如用 `[0-9]`、`[[:alnum:]_]`、`[[:space:]]`），退出码 `1` 时提示模型先排查正则写法，退出码 `2` 时直接把 `grep` 的报错作为结构化 `failure` 回传，避免模型把“正则方言写错”误判成“仓库里没有这段代码”。
 
 新建 `src/permission.ts`：
 
@@ -1084,25 +1033,4 @@ tool_use
 3. `beforeToolCall` 没有返回 `continue`，就不执行。
 4. 拒绝和工具失败都编码成 `tool_result`，不会直接结束 agent loop。
 
-下一章会把同一个 `AbortSignal` 传遍模型请求、等待、审批、文件操作和子进程。另外，对还没输出任何 delta 的临时性模型失败，做有限次数的重试。
-
-## 章末修正：正则名字不等于跨平台语义
-
-本章最初只笼统地写了“regular expression”。但执行层实际调用的是当前平台的 `grep -E`。
-
-- POSIX ERE 是各平台都支持的共同部分。
-- GNU grep 和 BSD grep 对 `\\d`、`\\w`、`\\s`、内联 flag、重复运算符的扩展支持不完全一样。
-- 写法不通用时，可能直接报错，也可能匹配出不同的结果。所以不能统一说成“只是悄悄匹配不到”。
-
-因此，`grep` 的 definition 改为明确要求使用 portable POSIX ERE（各平台通用的扩展正则写法）：
-
-```ts title="src/tools.ts（grep definition 修正）"
-description: 'Search files recursively with the platform grep command in extended-regexp mode. Returns file paths, line numbers, and matching lines. Use portable POSIX ERE syntax: PCRE constructs and backslash extensions vary by platform and may fail, match differently, or produce no matches. Prefer [0-9], [[:alnum:]_], and [[:space:]] over \\d, \\w, and \\s.',
-
-// pattern property
-description: 'Portable POSIX extended regular expression (ERE) to search for.',
-```
-
-exit code 1 仍然表示“没有匹配”，但结果会提醒模型先排除是不是语法写错了。exit code 2 时，把 grep 自己的报错信息作为错误结果返回。
-
-这条修正的重点不是多教一套正则，而是避免把“查询写错了”误判成“代码里没有这个东西”。
+下一章会把同一个 `AbortSignal` 传遍模型请求、退避等待、审批输入、文件读写和子进程组，并对还没吐出任何字符的瞬时模型故障做有限次数的重试。

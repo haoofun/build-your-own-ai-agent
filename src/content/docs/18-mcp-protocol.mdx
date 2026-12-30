@@ -3,38 +3,13 @@ title: '18 · 手写 MCP Client：传输、版本与进程'
 description: '用一个不接 agent 的 legacy stdio vertical slice 跑通逐行 JSON-RPC、初始化、分页、调用、超时、取消与三段关闭'
 ---
 
-第 17 章沿着“行为文本”这条线扩展了模型。另一条线是让 runtime 接入外部工具。
+第 17 章沿着“行为文本”这条线扩展了模型；另一条扩展轴，则是让 runtime 接入外部进程提供的可执行工具。
 
-直接装 MCP SDK，只要几行代码。但那样会把最值得亲眼看看的部分一起藏起来：
+直接引入官方 MCP SDK 只需几行代码，但那样会把最值得亲手摸一遍的底层细节一起遮住：子进程 `stdout` 上究竟流过怎样的字节流、并发请求与响应靠什么对号入座、协议版本在哪一步敲定，以及为什么“工具执行报错”不等于“协议通信出错”。
 
-- 子进程的 stdout 上到底流过什么。
-- 请求和响应怎么一一对上。
-- 协议版本在什么时候确定。
-- 为什么工具出错不等于协议出错。
+在动手前先厘清一个常见误解：MCP 并不是模型 API 层 tool use（function calling）的替代品。两者解决的是不同边界上的问题——tool use 规定的是**模型如何从宿主（host）声明的工具表里挑选工具并填写参数**；MCP 规定的则是**宿主如何向外部 server 发现能力、协商版本并转发调用**。原本 M 个宿主对接 N 个工具提供方需要各自维护 `M × N` 套私有胶水，统一协议后两边各实现一次标准接口，复杂度就收敛到了 `M + N`。（完整 MCP 规范还涵盖 Resources 与 Prompts，本书只聚焦 Tools。）
 
-MCP 不是 function calling 的替代品。两者管的是不同的事：
-
-- function calling（在 Anthropic API 里叫 tool use）规定的是：**模型怎样从 host 已经声明的工具里挑一个，并提交参数**。
-- MCP 规定的是：**host 怎样从外部 server 发现有哪些能力、协商协议、发起调用**。
-
-这里的 host 指运行 agent、对接模型的那个程序。第 19 章会把 MCP server 返回的工具定义，转换成普通的 Anthropic `tools` 项。模型仍然沿着原来的 tool-use loop 使用它们。
-
-所以可以这样理解 MCP 在“工具供给”这一侧的价值：
-
-- 没有统一协议时，M 个 host 对 N 个能力提供方，要各写一套适配，一共 M×N 套。
-- 有了统一协议，两边各实现一次标准接口，一共 M+N 套。
-
-这只是帮助理解的模型。MCP 还包括 Resources 和 Prompts，本书只实现 Tools。
-
-本章暂时不改 agent。我们先写一个只支持 legacy stdio Tools 的 MCP client，外加一个独立的 probe（探测脚本）。它按顺序做这几件事：
-
-1. 启动 server。
-2. 完成 `initialize`。
-3. 取完 `tools/list`。
-4. 调用 `tools/call`。
-5. 最后把进程收掉。
-
-第 19 章才把 SDK 版的远程工具并进 Tool Map。
+本章暂不改动 agent 主循环，先独立手写一个面向 legacy stdio 的最小 MCP client 与探测脚本（probe），把启动子进程、`initialize` 握手、`tools/list` 翻页、`tools/call` 调用直到进程回收的完整链路跑通；到第 19 章再切换为官方 SDK v2，把远程工具正式并入 `runAgent` 的工具表。
 
 ## 能力边界与控制流
 
@@ -52,67 +27,42 @@ initialize(2025-11-25)
   → close stdin → SIGTERM → SIGKILL
 ```
 
-本章只承诺下面这些：
+为了把线上消息格式（wire protocol）和进程生命周期讲透，这个手写纵向切片明确收窄在以下范围：
 
-- 只做 stdio transport（通过子进程的标准输入输出通信）。不做 Streamable HTTP、SSE 或 OAuth。
-- 只做 legacy 的 `2025-11-25` / `2025-06-18` 两个版本。不实现 `2026-07-28` 的 `server/discover`，也不实现逐请求的 `_meta` envelope。
-- 只做 Tools 的 list 和 call。不做 Resources、Prompts、Roots、Sampling 或 Logging。
-- 一个 client 对应一个子进程。不做重连、健康检查、热更新或工具下架。
-- 远程工具还没进入 agent。所以不讨论命名、权限、上下文成本和启动失败时的降级。
-- 默认只把 PATH、HOME、临时目录这些启动必需的变量传给 server。API key 等父进程的环境变量不会被悄悄带过去。额外的变量，必须在这个 server 的配置里明确写出来。
+- 只支持本地子进程 `stdio` 传输，不涉及 Streamable HTTP、SSE 或 OAuth。
+- 只覆盖 legacy 协议期的 `2025-11-25` 与 `2025-06-18` 两个版本，不实现 `2026-07-28` 引入的 `server/discover` 与逐请求 `_meta` 信封。
+- 只实现 Tools 的 `list` 与 `call`，不涉及 Resources、Prompts、Roots、Sampling 或 Logging。
+- 一个 client 实例严格对应一个子进程，不做断线重连、健康检查或工具热更新；工具命名冲突、权限审批与上下文开销等宿主集成问题留给第 19 章。
+- 默认只向子进程传递 `PATH`、`HOME`、临时目录等启动必需的环境变量，父进程里的模型 API key 等敏感变量不会顺带泄露过去；额外变量必须在该 server 的配置里显式声明。
 
-这不是“实现完整的 MCP”。它是一个 vertical slice（从头到尾打通一条最窄的路径），用来讲清 wire protocol（线上实际传输的消息格式）和进程责任。
+### 为什么手写版只覆盖 Legacy 握手
 
-### 为什么现在只手写 legacy
+MCP 协议演进分作两个阶段：`2024-10-07` 至 `2025-11-25` 属于 legacy 阶段，连接以 `initialize` 请求开场，随后由客户端补发一条 `notifications/initialized`；自 `2026-07-28` 起的 modern 阶段则改由 `server/discover` 先行探测能力，并在后续每次请求中附带协议版本与客户端能力声明（详见 [MCP 2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) 与 [SDK v2 protocol versions](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)）。
 
-MCP 的协议版本分成两个时代：
+手写阶段的目标是看清一次完整握手的真实报文，没必要把官方 SDK v2 兼容跨代协议的探测状态机重抄一遍。因此本章客户端固定以 `2025-11-25` 发起握手，同时兼容实测常用的 `2025-06-18`；等下一章切到官方 SDK v2 后，再通过配置支持向 modern server 发起 `auto` 协商。
 
-- `2024-10-07` 到 `2025-11-25` 属于同一个 legacy era。连接以 `initialize` 开始，之后发送 `notifications/initialized`。
-- `2026-07-28` 开始是 modern era。先用 `server/discover` 判断对方有什么能力，之后每次请求都带上协议版本和 client capabilities。
+### `initialize`：同时敲定语法版本与能力集合
 
-官方 SDK v2 才同时处理这两套行为。
+legacy 握手不只是双方交换一个版本号：client 先发出自己支持的 `protocolVersion`、`clientInfo` 和 `capabilities`；server 从中挑定双方都能理解的版本，连同 `serverInfo` 与自身具备的 `capabilities` 一并返回。
 
-本章用最新的 legacy 版本 `2025-11-25` 发起协商，同时接受 spike（早期探路实验）实际用过的 `2025-06-18`。
+本章客户端传出的 `capabilities: {}` 表明它不向 server 提供 Roots 或 Sampling 等反向回调；反过来，只有当 server 返回的 `capabilities` 中显式声明了 `tools`，客户端才会继续发 `tools/list`。版本号决定了这条管道上用哪套报文格式，而 `capabilities` 决定了双方接下来允许调用哪些方法。
 
-教学目标是把一条真实的握手跑通。手写 client 里不去复制 SDK 那套 dual-era 探测（同时兼容两个时代）。最终的 runtime 在下一章切到 SDK v2：默认走 `legacy`，显式设成 `auto` 时才去探测 modern server。
+### `stdout` 走协议，`stderr` 走诊断
 
-[MCP 2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)定义了本章的握手；[SDK v2 protocol versions](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/protocol-versions.md)解释了两种 era 和三种 negotiation mode（协商方式）。
+在 stdio 传输下，子进程的 `stdout` 是纯粹的 JSON-RPC 数据帧通道，每条消息必须严格压成单行 JSON（内部不含裸换行），既没有 TCP 常见的字节长度前缀，也没有 HTTP 头。但凡 server 把启动横幅、调试日志或异常堆栈误打印到了 `stdout`，客户端基于 `readline` 的逐行 `JSON.parse` 就会立刻报协议解析错误。所有给人看的诊断日志，都只能走不参与协议解析的 `stderr`。
 
-### `initialize` 同时协商版本与能力
+### 第三方子进程的环境变量收敛
 
-legacy 握手不只是互相报个版本号。过程是这样的：
+MCP stdio server 本质上是由配置文件指定、由 agent 代为拉起的第三方可执行程序，天然构成一道供应链边界。`defaultMcpEnvironment()` 默认只放行操作系统运行所需的基础路径变量，把父进程的 API key 等凭据挡在门外。当然，这只是环境变量层面的最小暴露——子进程依然以当前操作系统用户身份运行，读写磁盘与访问网络的能力并未受限，若要隔离系统资源仍需依赖容器或 OS 级机制。
 
-1. client 发出自己支持的 `protocolVersion`、`clientInfo` 和 `capabilities`。
-2. server 选一个双方都能用的版本，返回 `serverInfo` 和它提供的 capabilities。
+### 区分工具业务错误与协议层异常
 
-这里的 `capabilities: {}` 表示：这个最小 client 不向 server 提供 Roots、Sampling 这类反向能力。另一边，server 必须声明 `tools`，本章才会接着调用 `tools/list`。
+调用 `tools/call` 时会出现两类性质截然不同的失败：
 
-一句话说：版本决定“用哪套语法说话”，capabilities 决定“这条连接上允许说什么”。
+- **工具自身执行报错**：server 正常跑完了 JSON-RPC 请求，返回合法的 `result` 对象，只是其中标记了 `isError: true`（例如查询的记录不存在或参数未通过业务校验）。这类结果应当交给模型阅读，让模型有机会修正参数重试。
+- **协议或传输层故障**：响应里直接带了 JSON-RPC `error` 字段（如未知 method、协议帧非法或 server 内部未捕获崩溃），甚至连接中途断开。此时 client 的调用 Promise 应当直接 reject，并保留错误码与附加数据。
 
-### stdout 是协议，stderr 才是日志
-
-stdio server 的 stdout 不是普通的终端输出，而是 JSON-RPC 消息的传输通道。启动横幅、debug 日志、报错堆栈，只要混进 stdout，就会被 client 当成协议消息去解析。
-
-stderr 不参与协议，可以转给用户看，用来诊断。
-
-每条 JSON-RPC 消息必须正好占一行，中间不能有换行。这里没有 TCP 那种长度前缀，也没有 HTTP header 或 SSE event。我们只对 `readline` 交出的完整一行做 `JSON.parse`。
-
-### 第三方进程的最小权限
-
-stdio server 是配置文件里指定、由 agent 启动的第三方可执行文件。所以它也是一道供应链边界：你在运行别人写的程序。
-
-`defaultMcpEnvironment()` 只继承启动必需的 PATH、HOME、临时目录等变量。模型 API key 和父进程的其他 secret，必须按 server 一个个明确传进去。
-
-这是环境变量这一层的最小权限，不是 sandbox。server 仍然可能以当前操作系统用户的身份读文件、访问网络。要限制这些，需要额外的进程隔离机制。
-
-### 两层错误不能压成一句 throw
-
-`tools/call` 有两种失败：
-
-- server 正常处理了请求，但工具本身执行失败：JSON-RPC response 仍是 `result`，其中 `isError: true`；模型应看到并有机会修正。
-- 请求本身失败：response 带 JSON-RPC `error`，例如 method 不存在、参数协议非法或 server 内部异常；client promise reject，并保留 code 与 data。
-
-本章的 probe 会把这两种情况打印成不同的结果。第 19 章把它适配成 ToolResult 时，也必须保留“错误从哪一层来”的区别。
+本章的 probe 会把这两层失败分开展示；下一章封装成统一 `ToolResult` 时，同样会保留错误来源的层级区分。
 
 ## 完整代码增量
 

@@ -3,70 +3,40 @@ title: '11 · prompt caching：稳定前缀与差分上下文'
 description: '固定 system 缓存断点，把项目与运行时快照按变化追加到消息，并用 usage 区分缓存读取与新增尾部写入'
 ---
 
-第 10 章已经能数清每次请求有多少输入 token。但每次请求仍然会把 tools、system 和历史消息完整重发一遍。
+第 10 章算清了每轮请求的输入规模，也暴露出一笔明显的重复开销：由于 Messages API 本身无状态，agent 每跑一轮都要把完整的 `tools`、`system` 和前面所有历史消息重发一遍。只要开启 **prompt caching**，服务端就能把已经算过的前缀缓存下来，后续命中的部分不仅单价大幅下降，首字延迟也会更快（当然，模型实际读到的上下文长度并不会因此变短，真正削减 token 数量要等下一章做压缩）。
 
-本章做两件事：
-
-1. 启用 prompt caching（提示词缓存）。
-2. 修正第 06 章留下的结构：**system 只放跨会话都不变的基础行为；项目指令和运行环境放进 messages，并且只在变化时追加。**
-
-先说清楚缓存能做什么、不能做什么：
-
-- 能做的：重复的前缀算钱更便宜，第一个 token 返回得更快。
-- 不能做的：减少模型看到的 token。context window 里的 token 一个也不会少。
-- 真正减少 token，要等下一章的压缩（compaction）。
+但要想真正命中缓存，我们必须先推翻第 06 章组装 `system` 的老办法。
 
 ## 能力边界与控制流
 
 ```text
 tools
-  → constant system [explicit breakpoint]
+  → constant system [显式 cache_control 断点]
   → existing messages
-  → changed context message（project / runtime blocks）
-  → current user message [automatic caching]
+  → changed context message（仅当 project / runtime 变化时追加）
+  → current user message [顶层 automatic caching 顺延]
 
-first prompt: project + runtime + user text
-unchanged next prompt: user text only
-project changed: project replacement + user text
-runtime changed: runtime replacement + user text
+首轮输入:       project + runtime + user text
+环境未变的下一轮: user text only
+CLAUDE.md 变更: project replacement + user text
+分支或目录变更:  runtime replacement + user text
 ```
 
-请求同时用两层缓存：
+Anthropic 严格按 `tools → system → messages` 的字节前缀顺序匹配缓存：只要前面改了一个字符，从改动点往后的整段缓存就全部作废，而且服务端不会报错提醒你“缓存失配了”，只会默默按全价重新计费。
 
-- system 的最后一块带显式的 `cache_control`，也就是一个缓存断点（breakpoint）。它保护 tools 和基础指令这段前缀。
-- 请求顶层开启 automatic caching（自动缓存）。它让断点跟着 messages 的末尾往后移。
+回头看第 06 章，当时图省事把 `CLAUDE.md`、工作目录、Git 状态甚至时间戳一股脑拼进了 `system`。一旦开启缓存，时间戳或工作区文件稍有变动，连带后面几万 token 的对话历史就全都白缓存了；甚至 coding agent 自己在任务中途修改了 `CLAUDE.md`，也会把 `system` 前缀掀翻。反过来，如果我们为了保住 `system` 不变，改成每轮都在用户消息前硬塞一份完整的环境快照，历史里又会堆满大同小异的重复文本。
 
-匹配规则：Anthropic 按 tools → system → messages 的顺序匹配缓存。前面任何一个字节变了，后面的前缀都匹配不上。
+因此这一章把上下文同步改造成**稳定前缀 + 差分消息快照**：
 
-最低可缓存长度、TTL（缓存有效期）和支持的模型，都会随模型变化。实测前以 [Anthropic prompt caching 文档](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) 为准。
-
-第 06 章把 `CLAUDE.md`、cwd、平台、shell、时间和 Git status 都拼进了 system。没有缓存时，这样写很直观。加上缓存后，出现了两个问题：
-
-1. Git status 或时间一变，system 后面整段消息的缓存都会失效。而且 API 不会把这当成错误报出来。
-2. 如果改成每轮把这些字段完整搬进 user message，历史里会堆积很多几乎一样的快照，浪费窗口。
-
-本章改用差分快照：
-
-- 每轮仍然重新读取环境，保证信息是新的。
-- 只有渲染出来的结果和上次不同，才追加一个替换块。
-
-所以这里说的“稳定”，不是永远不变，而是：**没变化时不重复出现；有变化时，明确生成一条新的事实。**
-
-| 方案 | 信息新不新 | 缓存与上下文的代价 | 本章选择 |
+| 组织方式 | 环境是否最新 | 对缓存前缀与窗口的影响 | 本章取舍 |
 |---|---|---|---|
-| 启动时冻结全部环境 | 会话中途可能过期 | system 不变；只付一次 token | 否 |
-| 每轮追加完整快照 | 始终最新 | system 不变；重复的快照一直占着窗口 | 否 |
-| 每轮读取、只追加变化 | 始终最新 | system 不变；只为变化的部分付 token | 是 |
+| 启动时一次性冻结进 `system` | 会话中途切分支或改规则后过期 | `system` 稳定，但模型看到过时事实 | 不采用 |
+| 每轮往 `messages` 硬塞完整快照 | 始终最新 | `system` 稳定，但重复快照不断挤占窗口 | 不采用 |
+| 固定 `system` + 仅在快照变化时追加替换块 | 始终最新 | 前缀零破坏，未变化时零额外 token | **采用** |
 
-Codex 也是这个思路：先取得环境快照，再把变化写成消息。这里借鉴的是“按状态差分”这个思路，没有照搬它的内部消息格式。源码可以在 [Codex 的 world-state context 实现](https://github.com/openai/codex/blob/main/codex-rs/core/src/context/world_state/agents_md.rs) 核对。
+具体做法是在请求里配两层缓存：`system` 只留跨会话恒定不变的基础指令，并在末尾打上显式的 `cache_control` 断点锁死 `tools + system`；请求顶层再打开自动缓存，让断点随着 `messages` 末尾自动往后顺延。至于 `CLAUDE.md` 和运行环境，每轮依然重新读取渲染成 `ContextSnapshot`，只有和上一次快照对比确实发生了变化，才往 `messages` 追加一条声明“替换上一版同类信息”的用户消息块。
 
-把项目规则放进 messages，不是本项目独有的降级做法。2026-09-30 核对过：
-
-- [OpenAI Codex prompting guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide#using-agentsmd) 把 `AGENTS.md` 作为 user 角色的消息。
-- [Claude Code memory 文档](https://code.claude.com/docs/en/memory#claude-isnt-following-my-claudemd) 也写明，`CLAUDE.md` 作为 system 之后的 user 消息发送。
-- 不过，[Claude Code 术语表](https://code.claude.com/docs/en/glossary#system-reminder) 说明，部分模型的 system reminder 用的是真正的 system 角色。所以不能说所有版本、所有模型的消息结构都一样。
-
-和第 06 章把规则放在 system 相比，本章确实改变了规则的角色。这会不会影响模型遵守规则、完成任务，还需要单独验证。缓存测试证明不了这一点。
+把项目指令挪到 `system` 之后的 `user` 消息里，也是业界成熟工具的通行做法——无论是 [OpenAI Codex 处理 `AGENTS.md`](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide#using-agentsmd) 还是 [Claude Code 发送 `CLAUDE.md`](https://code.claude.com/docs/en/memory#claude-isnt-following-my-claudemd)，都采用了类似的消息侧注入思路，兼顾了缓存命中率与动态更新能力。
 
 ## 完整代码增量
 
@@ -415,16 +385,5 @@ mock（假的模型响应）只能证明请求结构是对的，不能证明 pro
 
 ## 已验证的边界
 
-- **会变的项目信息和环境放在 system 里，悄悄破坏了后面的缓存**。system 缩成一个没有参数的常量；项目和运行环境改成放在消息里的差分快照。`cache.test.ts` 断言整个请求只有一个显式断点。
-- **每轮完整的运行环境块在历史里重复堆积**。比较渲染后的快照，只追加变化的那一类。`system.test.ts` 的「两次相同读取产生 0 个块」覆盖这条。
-
-## 章末修正：缓存设计本质上是状态同步
-
-这次修正对应四个知识点：
-
-1. 缓存能不能命中，由前缀的字节和请求配置一起决定。
-2. “当前状态”要做成可以比较的快照。
-3. 差分消息必须写清楚“它替换哪一块”。
-4. 验收缓存时，要看各类 token 分别有多少，不能把 `cache_creation = 0` 当目标。
-
-检查缓存时分别读创建和读取字段，同时把两者算进上下文占用。
+- **易变环境写进 `system` 导致缓存静默失效**：`system` 收敛为无参常量并打上唯一显式缓存断点；项目指令与运行环境挪入消息侧差分快照，`cache.test.ts` 直接断言请求结构。
+- **每轮无脑重贴环境快照挤占窗口**：对比上次渲染快照，无变化时产生 `0` 个附加块；验收时同时核对 `cache_creation_input_tokens`（仅覆盖新增尾部）与 `cache_read_input_tokens`（随复用历史增长），并把两者一并计入真实上下文水位。

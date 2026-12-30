@@ -70,9 +70,9 @@ export const callModelAnthropic: CallModel = async (
 
 和上一章的 `callModel()` 对照，这些东西都消失了：`API_URL`、`x-api-key`、`anthropic-version`、`JSON.stringify()`、`res.ok` 检查，还有那句 `as Message` 断言。
 
-`new Anthropic()` 默认读取 `ANTHROPIC_API_KEY`。`client.messages.create()` 接收的仍是我们熟悉的参数：`model`、`max_tokens`、`messages`、`tools` 和 `tool_choice`。上一章那个 `disable_parallel_tool_use: false` 也还在，所以模型仍然可以在一次响应里提出多个调用。
+`new Anthropic()` 默认读取 `ANTHROPIC_API_KEY`，`client.messages.create()` 接收的仍是我们熟悉的参数：`model`、`max_tokens`、`messages`、`tools` 和 `tool_choice`。这里顺手把 `max_tokens` 从前几章的 `1024` 调高到了 `8192`：上一章引入 `write_file` 后，整份文件内容都要装在工具调用的 JSON 参数里生成出来，`1024` 很容易在写稍长的文件时把 JSON 截成半截（返回 `stop_reason: 'max_tokens'`）。`max_tokens` 只是单次生成上限，账单依然按实际吐出的 token 计费；调大它能避开绝大多数常规文件被截断的情况，异常停止原因的显式兜底留到第二部分再收拢。
 
-函数体只剩一次 `create()`。没有格式转换，`return` 之前也没有任何加工。
+函数体只剩一次 `create()` 调用，`return` 之前没有任何格式搬运。
 
 `ModelResponse` 不是另一种格式，只是一个**更窄的视角**：
 
@@ -1028,13 +1028,3 @@ agent loop
 >
 本章删除了 `src/types.ts`：wire types（线上传输的数据类型）由 SDK 取代，`Tool` 搬进 `tools.ts`，`ProcessError` 搬进 `env.ts`。
 </ChapterMilestone>
-
-## 章末修正：给完整的工具调用留出输出空间
-
-最初的 `max_tokens: 1024` 够短回答用，却很容易截断 `write_file` 调用，因为这种调用要带上整份文件内容。
-
-截断时，模型可能以 `max_tokens` 停下。半截的工具参数，组不成一次合法的工具调用回合。所以当前 checkpoint（冻结的代码版本）把主请求的上限改成了 `8192`。
-
-这只是输出上限，不是预付 token。账单仍然按实际生成的量计算。
-
-这里只是先把可用空间加大，并不代表截断问题都解决了。`max_tokens` 这种停止原因仍然需要单独处理和收尾。这条路径做完之前，不能把“上限提高了”说成“不会再截断了”。
