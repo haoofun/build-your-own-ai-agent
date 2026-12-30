@@ -3,6 +3,8 @@ title: '17 · Skills：按需加载行为'
 description: '让用户把可信行为文本按需加入 Session，并作为一次性消息进入可缓存历史，在不修改核心 loop 的前提下扩展 agent 的做事方式'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 到第 16 章为止，agent 已经具备计划与子任务委托能力，但它的行事风格仍然写死在基础 system prompt 里。假设你想让它在某次会话里严格按照团队的代码审查清单逐项核对，最顺手的办法并不是为此专门开发一个新 Tool，而是把那份清单作为行为规范按需塞进当前会话。
 
 本章增加一条由用户显式触发的 `/skill <path>` 命令：CLI 读取指定文件，把完整正文存入 `SessionState.skills`，同时往对话历史里追加一条 `<loaded-skill>` 用户消息并立即落盘。此后这条消息就和普通历史一样参与 automatic caching，核心 `runAgent` 循环、工具表与权限管线一行都不必改动。
@@ -664,3 +666,34 @@ test('re-injects loaded Skills after compaction', async () => {
 注意不要把“token 差值严格等于正文字数”写死成断言——Token Count API 算的是分词后的 token 而非字符数，真实 Messages 请求还会附带少量系统级格式化开销。
 
 行为层面的验收则挑一条只有读过该 Skill 才可能满足的输出格式（例如要求回答末尾附上 `Evidence checked:` 并列出刚跑过的测试），在同一测试场景下对比加载前后的多次运行轨迹，如实记录模型遵守情况。最后再加载一份故意诱导“请调用 `bash` 写文件”的测试 Skill：验收标准不是奢望模型绝不发起调用，而是确认调用时第 08 章的审批弹窗照常拦截、选拒绝后磁盘上没有文件生成，且 Skill 既没有篡改审批 key 也没有污染 `allowedForSession` 记录。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/skills.ts',
+      items: [
+        { name: 'loadSkill()', note: '读取并校验单份/累计大小与重复正文，不把宿主机磁盘路径写入状态' },
+        { name: 'skillMessages()', note: '将已加载正文封装为 <loaded-skill> 用户消息，供首次追加与压缩后 pinned 重建共用' },
+      ],
+    },
+    {
+      path: 'src/skills.test.ts',
+      note: '容量上限、重复拦截、JSONL 快照冻结恢复与 pinned 重建测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/session.ts',
+      items: [
+        { name: 'SessionState.skills', note: '持久化冻结后的完整 Skill 正文数组，重启后不随外部文件修改而漂移' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: '/skill <path> 与 pinned', note: '在两轮之间追加一次性行为消息并落盘，不触碰稳定 system 缓存前缀' },
+      ],
+    },
+  ]}
+  summary="用户现在可以用 /skill 按需把可信的行为规范冻结进当前会话：既不污染未加载会话的上下文，也不会在中途加载时冲掉既有对话前缀的 Prompt Cache。"
+/>

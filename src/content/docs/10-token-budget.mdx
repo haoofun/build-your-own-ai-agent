@@ -3,6 +3,9 @@ title: '10 · 上下文账本：计数、真值与截断'
 description: '拆开累计成本与上下文真值，并用 afterToolCall 在工具输出进入 messages 前统一截断'
 ---
 
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 09 章已经能把一轮任务稳妥地跑完，但此时的 CLI 对开销和容量还是两眼一抹黑：既答不出“聊到现在一共花了多少钱”，也不知道“下一轮发出去离 200k 上下文窗口还有多远”；要是某个工具一口气吐出十万行日志，整坨文本会原封不动塞进 `messages`，等到下一轮发请求时直接把上下文撑爆。
 
 这一章专门来算清这笔账，并给工具输出装上阀门：区分累计费用账本与当前上下文水位，给 `read_file` 加上按行与字符双上限的分页读取，再用 `afterToolCall` 为其余所有大输出兜底截断。
@@ -206,6 +209,10 @@ export function prepareReadFile(input: unknown): PreparedToolCall {
 现在，`read_file` 的正常结果不会再被本章默认的通用截断器挖空。如果 host 另外调低了全局预算，必须同时调低页面预算。
 
 `bash`、`grep` 和以后接入的 MCP，仍然主要靠通用截断来保护。所以不能因为 `read_file` 有了分页，就删掉 `afterToolCall`。
+
+<Callout type="tip" title="参考实现 code/src/tools.ts 的两处额外输出治理">
+除了 `read_file` 分页与 `afterToolCall` 全局截断外，仓库参考实现的 `code/src/tools.ts` 还给另外两个高频本地工具补了细粒度阀门：`grep` 支持可选的 `max_matches` 参数（默认 50 条、上限 200 条，超出时附加缩小范围提示），`bash` 支持可选的 `log_path` 参数（在跑喧闹的测试套件前把完整合并输出落盘备查，只把有界预览返回给模型）。
+</Callout>
 
 新建 `src/usage.ts`。账本分四类记：普通 input、cache read、cache creation、output。cache creation 再按 TTL（缓存有效期）分开记，否则第 11 章没法准确算钱：
 
@@ -1166,3 +1173,61 @@ loop 里只有主请求那一次会调用 `addModelUsage`。
 这套账本目前还有两处留白：一是 `callModelWithRetry` 只把最终成功那一次响应交回上层，中途失败抛错的尝试拿不到 `usage` 对象，是否产生计费只能以服务端账单为准；二是 `estimateCostUsd` 目前把 Haiku 4.5 的百万 token 单价写成了模块常量，如果切到其他模型，token 计数依然准确，美元数字则要等到第 21 章引入外部价格快照后才能按模型动态换算。
 
 到这里，用量和水位已经透明了，单次超大工具输出也被挡在了门外。但每轮请求依然在按原价重复发送一模一样的工具表、系统指令和旧消息前缀——下一章引入 prompt caching，把这笔重复开销降下来。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/read-page.ts',
+      items: [
+        { name: 'formatReadPage()', note: '按 offset / limit 与字符预算分页编号，并在尾部给出下一页续读提示' },
+        { name: 'readPositiveInteger()', note: '统一校验分页正整数参数' },
+      ],
+    },
+    {
+      path: 'src/usage.ts',
+      items: [
+        { name: 'Usage / mergeUsage()', note: '拆分普通输入、输出、缓存读取与按 TTL 分桶的缓存写入' },
+        { name: 'contextTokensFromUsage()', note: '从单次响应还原包含缓存命中在内的完整输入水位' },
+        { name: 'estimateCostUsd()', note: '基于累计 token 账本估算会话参考美元开销' },
+      ],
+    },
+    {
+      path: 'src/context.ts',
+      items: [
+        { name: 'truncateToolResult()', note: '保留首尾上下文的有界截断器，在进入 messages 前兜底超大工具输出' },
+        { name: 'truncateToolCallResult()', note: '接入 afterToolCall 的统一结果治理钩子' },
+      ],
+    },
+    {
+      path: 'src/read-page.test.ts / src/context.test.ts',
+      note: '十万行分页边界与首尾截断确定性测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/tools.ts',
+      items: [
+        { name: 'read_file', note: '支持 offset / limit 分页读取，避免大文件被通用截断器腰斩' },
+      ],
+    },
+    {
+      path: 'src/model.ts',
+      items: [
+        { name: 'countInputTokensAnthropic()', note: '封装官方 countTokens 接口，在发起主请求前预估输入规模' },
+      ],
+    },
+    {
+      path: 'src/agent.ts',
+      items: [
+        { name: 'afterToolCall / countInputTokens', note: '工具结果入历史前统一截断，发出上下文水位事件并汇总 usageDelta' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: '/cost 与 /context 雏形', note: '拆分累计花费账本与单次请求上下文水位两套观测视图' },
+      ],
+    },
+  ]}
+  summary="现在 agent 能分开核算“聊到现在一共花了多少 token”与“下一轮离 200k 窗口还有多远”，并通过 read_file 分页和 afterToolCall 双重防线挡住单次超大输出。"
+/>

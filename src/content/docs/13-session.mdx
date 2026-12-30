@@ -3,6 +3,8 @@ title: '13 · 线性 Session：完整快照、cwd 与损坏尾行恢复'
 description: '每次 prompt settle 后追加带 cwd、savedAt 的完整快照，只从半写尾行退回上一份'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 走到第 12 章，真正需要跨回合、跨进程保留下来的会话状态其实只有两样：可能经过压缩改写的 `messages` 数组，以及合并了主请求与摘要调用的 `usageTotals` 累计账本。等这两块数据结构定型之后，再动手做磁盘持久化才不会反复推倒迁移。
 
 ## 能力边界与控制流
@@ -888,3 +890,29 @@ test('keeps both needles through truncation, compaction and tail recovery', asyn
 - **Session 从 A 项目被带到 B 项目执行**。envelope 保存绝对 `cwd`；默认恢复不一致即失败，第 20 章才允许显式确认。
 
 跨轮状态已经有了保存边界。下一章把 Todo 和计划模式加入同一份会话快照。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/session.ts',
+      items: [
+        { name: 'SessionState / SessionSnapshot', note: '定义带 schemaVersion、cwd、savedAt 信封的完整会话快照结构' },
+        { name: 'appendSessionSnapshot()', note: '单行 JSONL 追加并显式 fsync，写盘失败抛出 SessionCommitError' },
+        { name: 'loadSessionSnapshot()', note: '严格校验完整快照与 cwd 一致性；仅对崩溃留下的半写尾行带警告回退上一条' },
+      ],
+    },
+    {
+      path: 'src/session.test.ts / src/part3.test.ts',
+      note: '半写尾行恢复、非法完整记录拒绝、跨目录拦截及第三部分综合回归测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: '启动恢复与落盘提交', note: '启动时恢复同目录快照；每轮 settle 后先落盘确认，再推进内存中的 session 与 contextSnapshot' },
+      ],
+    },
+  ]}
+  summary="对话历史与累计 token 账本现在能以追加式 JSONL 快照跨越进程重启，掉电半写尾行可安全回退上一条，跨目录误用与脏数据则被严格拒之门外。"
+/>

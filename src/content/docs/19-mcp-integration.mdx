@@ -3,6 +3,11 @@ title: '19 · MCP 接入 Runtime：命名、成本与失败隔离'
 description: '用官方 MCP SDK v2 把真实 stdio Tools 原子并入现有 Tool Map，同时保住权限、错误、取消、缓存与进程清理边界'
 ---
 
+import AgentTrace from '../../components/AgentTrace'
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+import Steps from '../../components/Steps.astro'
+
 第 18 章的手写 client 已经能完成握手、翻页和调用，但它还只是一支独立脚本。如果图省事，直接在 CLI `main()` 开头连上所有 server、把 `tools/list` 返回的条目一把塞进工具数组，随便遇到一个现实故障就会拖垮整个程序：某个 server 进程没起来、两个 server 暴露了同名工具，或者运行中途连接意外断开。
 
 本章让手写协议客户端退居对照示例，正式实现切到官方 MCP TypeScript SDK v2（`@modelcontextprotocol/client`），通过一层边界适配器把 stdio server 的 Tools 原子并入现有的 Tool Map。核心的 `runAgent` 循环依然只认识普通的 `Tool` 接口——第 08 章的审批、第 09 章的 `AbortSignal`、第 07 章的事件流以及第 10 章的结果截断全部原样复用。这也用代码印证了上一章的定位：`RemoteTool → Anthropic.Tool` 就是协议转换的边界，`runAgent` 根本无需关心一个工具来自本地函数还是远端进程。
@@ -62,14 +67,15 @@ MCP 工具定义和本地工具拼在一起，排在 Anthropic 请求最前端�
 
 在项目里安装官方 `@modelcontextprotocol/client` v2 包之前，先把第 18 章的手写代码归档整理好，避免 `src/` 里留下无人引用的孤儿模块：
 
-```text
-examples/mcp-handwritten-client/
-  client.ts
-  probe.ts
-fixtures/mcp/
-```
+<Steps>
+1. **迁出手写协议实现** —— 把第 18 章的客户端与探测脚本移到 `examples/mcp-handwritten-client/`（包含 `client.ts` 与 `probe.ts`），并将 `npm run mcp:probe` 指向新路径以便随时对照复跑。
+2. **保留共享测试夹具** —— `fixtures/mcp/` 留在项目根目录下，同时服务于手写探针与本章的自动化集成测试。
+3. **收口生产目录** —— `src/` 下只保留正式的 SDK 适配器 `src/mcp.ts`。
+</Steps>
 
-手写协议实现与探针迁入 `examples/mcp-handwritten-client/`（`npm run mcp:probe` 随之指向新路径以便随时对照复跑），测试共用的本地假 server 留在 `fixtures/mcp/` 同时服务于手写探针与自动化测试，`src/` 下只保留正式的 SDK 适配器。
+<Callout type="info" title="参考实现的工具表装配：code/src/tool-assembly.ts">
+随着本地工具、Todo/Plan 工具、每轮独立计数的 `task` 工具以及远程 MCP 工具陆续汇合，仓库参考实现把父循环的工具拼装单独抽成了 `code/src/tool-assembly.ts` 中的 `createParentTools()`，并在合并后按 `definition.name` 字典序固定排序、统一做重名断言，确保跨轮请求的 `tools` 前缀顺序严格确定，不会因工具挂载顺序抖动而冲掉 Prompt Cache。
+</Callout>
 
 下面的实现基于 `@modelcontextprotocol/client@2.4.0`，用到了 `getProtocolEra()`、`versionNegotiation`、`serveStdio(..., { legacy: 'reject' })` 以及不带 cursor 时自动聚合分页（默认上限 64 页）的 `listTools()`（参见官方 [2026-07-28 迁移说明](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/support-2026-07-28.md)与 [v2 升级指南](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/migration/upgrade-to-v2.md)）。锁定依赖版本后，我们会通过 `tsc` 类型检查、legacy / modern 双夹具测试以及真实 stdio 调用来共同兜底：
 
@@ -959,3 +965,57 @@ void serveStdio(buildServer, { legacy: 'reject' })
 - **早期手写原型把 MCP 启动放在 `main()` 最前，一个 server 连不上就拖垮整个 agent**。per-server connect / list / stage 失败只 warning 并 close；配置解析错误仍 fail-fast。
 - **早期原型在 CLI 用一句 `throw` 把 tool error 与 protocol error 压成同一层**。`tool` / `protocol` / `sdk` / `unknown` details 分类，模型文本也保留不同前缀。
 - **server 自报 name 含斜杠，或 lossy sanitize 造成碰撞**。public name 使用配置 alias；整批 stage 后显式冲突检查，不静默覆盖。
+
+下面的执行链展示了远程 MCP 工具在并入统一 Tool Map 后的运行轨迹——对 `runAgent` 来说，它和本地工具一样走 `prepare → beforeToolCall → execute → afterToolCall` 管线：
+
+<AgentTrace
+  client:visible
+  title="mcp runtime · unified tool pipeline"
+  subtitle="mcp__docs__search → approval → truncateToolResult"
+  autoPlay={false}
+  height={350}
+  events={[
+    { role: 'user', text: '用挂载的 docs 服务查一下 versionNegotiation 的默认值说明。' },
+    { role: 'assistant', text: '调用远程 docs 服务的 search 工具检索文档。' },
+    { role: 'tool_use', name: 'mcp__docs__search', input: { query: 'versionNegotiation legacy auto' } },
+    { role: 'permission', text: 'call MCP tool docs/search', decision: 'allowed' },
+    { role: 'tool_result', exit: 0, text: '[protocol-versions.md] legacy sends initialize (2025-11-25) directly; auto probes server/discover first and falls back on legacy servers.' },
+    { role: 'assistant', final: true, text: 'SDK v2 中 legacy 会直接发送 2025-11-25 的 initialize 请求，而 auto 会先发 server/discover 探测并在遇到旧服务时回退。' },
+  ]}
+/>
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/mcp.ts',
+      items: [
+        { name: 'connectMcpServers()', note: '基于官方 SDK v2 逐个连接 .byoaa-mcp.json 中的服务，单服务故障隔离为 warning' },
+        { name: 'mcp__<alias>__<tool>', note: '基于本地配置别名编码工具名，先全量校验无冲突再整批注册进 Tool Map' },
+        { name: 'callTool 适配层', note: '透传 AbortSignal 与超时，绑定 mcp 审批范围，分类封装工具/协议/SDK 错误并过滤非文本块' },
+      ],
+    },
+    {
+      path: 'examples/mcp-handwritten-client/ & fixtures/mcp/',
+      note: '归档第 18 章手写协议实现作对照，保留 legacy 与 modern 双代本地测试 server',
+    },
+    {
+      path: 'src/mcp.test.ts',
+      note: '名称碰撞整批回滚、双代协议协商、断线错误分类与退出清理测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/cli.ts / src/context.ts',
+      items: [
+        { name: '统一工具表装配与 finally 回收', note: '远程工具复用同一套审批、Abort 与输出截断防线（参考仓库抽为 code/src/tool-assembly.ts）' },
+      ],
+    },
+    {
+      path: 'package.json',
+      items: [
+        { name: '@modelcontextprotocol/client', note: '锁定 2.4.0 官方 v2 客户端依赖' },
+      ],
+    },
+  ]}
+  summary="外部 stdio MCP 服务现在能以原子批次安全并入现有 Tool Map：内核循环零特判，审批、取消、大结果截断与单服务故障隔离全部闭环。"
+/>

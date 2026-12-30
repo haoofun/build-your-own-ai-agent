@@ -3,6 +3,9 @@ title: '09 · 重试、取消与清理'
 description: '对流式请求做有限安全重试，并让同一个 AbortSignal 穿过模型、审批、文件和整个子进程组'
 ---
 
+import AgentTrace from '../../components/AgentTrace'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 08 章拦住了未经批准的危险操作，但长任务跑在真实环境和网络里，随时会撞上两类运行期状况：一是上游 API 偶发 429 限流或连接闪断，一点小抖动就让跑了半截的任务功亏一篑；二是用户发现模型走偏了按 `Ctrl+C` 喊停，结果只打断了终端打印，底下跑着的 `bash` 子进程还挂在后台孤立运行。
 
 这一章把第二部分的最后两块拼图补齐：给单次模型请求加上受控的自动重试，并让同一个 `AbortSignal` 从终端一直穿透到流式请求、退避等待、权限询问和整个子进程组。
@@ -1938,4 +1941,62 @@ CLI 保存已成对提交的 result.messages，下一轮新建 AbortController
 - **首段文本流出后禁止重试**：通过包装 `onTextDelta` 记录 `sawDelta`，一旦已有字符推向界面就不再自动重发请求。
 - **子进程组三段清理**：取消或超时后先关 `stdin`，再隔 100 ms / 1100 ms 向 POSIX 进程组发送 `SIGTERM` / `SIGKILL`，并等 `'close'` 事件收尾后再结束工具调用。
 
+下面回放一次首字流出前撞上 `529 overloaded_error` 时的受控退避重试——因为屏幕尚未收到任何 `text_delta`，`callModelWithRetry` 自动等待退避窗口并重发请求，使整轮任务无感恢复：
+
+<AgentTrace
+  client:visible
+  title="transient retry · pre-delta recovery"
+  subtitle="callModelWithRetry(maxAttempts = 3)"
+  autoPlay={false}
+  height={350}
+  events={[
+    { role: 'user', text: '跑一下单元测试确认 retry 模块正常。' },
+    { role: 'error', code: 'HTTP 529', text: 'overloaded_error (sawDelta = false, retryable)' },
+    { role: 'retry', attempt: 1, max: 3, backoff: '1.1s' },
+    { role: 'assistant', text: '现在运行 retry 单元测试。' },
+    { role: 'tool_use', name: 'bash', input: { command: 'npx tsx --test src/retry.test.ts' } },
+    { role: 'permission', text: 'run `npx tsx --test src/retry.test.ts`', decision: 'allowed' },
+    { role: 'tool_result', exit: 0, text: 'PASS  retry.test.ts (6 tests)' },
+    { role: 'assistant', final: true, text: '6 项重试与退避边界测试全部通过。' },
+  ]}
+/>
+
 到这里，最小 agent 已经能感知项目环境、流式汇报进度、拦截危险操作，并在网络抖动或手动中断后体面收场。下一章进入第三部分，开始算清每次调用花了多少 token、离上下文上限还有多远。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/retry.ts',
+      items: [
+        { name: 'callModelWithRetry()', note: '仅在未流出任何文本增量（!sawDelta）且错误可重试时执行有限退避重试' },
+        { name: 'retryDelayMs()', note: '解析上限 60s 的 Retry-After 头，缺省时退回指数退避加随机抖动' },
+        { name: 'sleep(ms, signal)', note: '可被同一根 AbortSignal 立即唤醒中断的退避计时器' },
+      ],
+    },
+    {
+      path: 'src/retry.test.ts / src/abort.test.ts',
+      note: 'sawDelta 禁重发、Retry-After 上限与脱离进程组清理测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/model.ts',
+      items: [
+        { name: 'maxRetries: 0 + signal', note: '关闭 SDK 隐式重试，把取消信号直传底层 HTTP 流' },
+      ],
+    },
+    {
+      path: 'src/env.ts',
+      items: [
+        { name: 'runChild() 进程组管理', note: 'POSIX 下以 detached 进程组启动，取消或超时按 stdin.end → SIGTERM → SIGKILL 三段回收并等待 close' },
+      ],
+    },
+    {
+      path: 'src/agent.ts / src/tools.ts / src/permission.ts / src/cli.ts',
+      items: [
+        { name: '全链路 AbortSignal 透传', note: '注册 readline 与 process 双 SIGINT，按一次 Ctrl+C 取消当轮任务并保持已提交消息成对合法' },
+      ],
+    },
+  ]}
+  summary="瞬时网络抖动现在能在吐字前自动退避自愈，按一次 Ctrl+C 则能顺着同一根 AbortSignal 干净收掉网络流、审批提示与后台子进程组。"
+/>

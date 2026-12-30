@@ -3,6 +3,10 @@ title: '22 · 对照实验与证据收口'
 description: '冻结递增消融配置与任务版本，在配对随机顺序下重复运行，并同时报告通过率区间、token、成本和跨 Part 证据'
 ---
 
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+import Steps from '../../components/Steps.astro'
+
 第 21 章已经能产出一份完整可追溯的单次运行记录，但“跑过一次”很有可能只是采样运气好。要把功能开关的实际取舍看清楚，我们需要一套受控的对照实验流程：先在干净代码树上冻结基准计划（baseline），再把同一批考题重复送进三份递增消融配置里：
 
 - **A（`A-no-compaction`）**：同时关闭 compaction 与 Todo。
@@ -40,7 +44,9 @@ report
 
 ## 完整代码增量
 
-（注：准备阶段的静态预算汇总字段 `worstCaseUsd` 目前直接把单次 `maxUsd` 软上限相加，尚未把每个 attempt 末次飞行请求可能超出的那一点余量算进去，因此它本质上是整轮软上限的静态预估，真正兜底靠运行期的已结算账本拦截。）
+<Callout type="warning" title="预算边界：worstCaseUsd 是软上限的静态汇总">
+准备阶段的静态预算汇总字段 `worstCaseUsd` 直接把单次 `maxUsd` 软上限相加，尚未计入每个 attempt 末次飞行请求可能超出的少量结算余量；因此它只是整轮软上限的静态预估，运行期兜底仍靠已结算账本实时拦截。
+</Callout>
 
 三份配置文件除 `name` 与 `features` 外逐字相同：
 
@@ -1255,18 +1261,66 @@ test('plan parser rejects duplicate task ids and escaping paths', () => {
 
 ## 运行一轮小规模对照
 
-在干净的参考实现 checkout 中，从 `code/` 目录生成计划。执行计划会调用真实模型，需要配置 API key。
+在干净的参考实现 checkout 中，从 `code/` 目录按三步跑完一轮小规模对照（执行阶段会发起真实模型请求，需提前配置 API key）：
 
-```bash
-npm run experiment:prepare -- --repetitions 2 --seed 42 --max-usd 5 --out eval/runs/plan.json
-npm run experiment -- eval/runs/plan.json
-npm run experiment:report -- eval/runs/<run-id>/experiment.json
-```
+<Steps>
+1. **冻结实验计划** —— 校验工作树干净与 A/B/C 递增消融约束，生成带固定随机种子的配对执行表：
 
-把最后一行的 `<run-id>` 替换为运行输出中的目录名。预算用来决定何时停止启动新尝试，已经发出的模型请求仍可能产生费用。结果包含通过、失败、超时、预算耗尽和基础设施错误等状态，统计时保留这些分类。
+   ```bash
+   npm run experiment:prepare -- --repetitions 2 --seed 42 --max-usd 5 --out eval/runs/plan.json
+   ```
+2. **按打乱的配对块执行评测** —— 逐次重核全部哈希并在整轮软预算上限内运行：
+
+   ```bash
+   npm run experiment -- eval/runs/plan.json
+   ```
+3. **汇总分层区间与配对胜负报表** —— 将 `<run-id>` 替换为上一步输出的运行目录名：
+
+   ```bash
+   npm run experiment:report -- eval/runs/<run-id>/experiment.json
+   ```
+</Steps>
+
+预算门限用于决定何时停止启动新尝试，已在飞行中的末次请求仍可能产生少量结算费用；所有通过、失败、超时、预算耗尽与基础设施错误均在 `attempts.csv` 与汇总报表中分列保留。
 
 ## 一次实测的结果
 
 三项受控任务各重复两次，A、B、C 各运行六次，模型为 Haiku 4.5。A 通过 6 次，B 和 C 各通过 4 次。四次失败都发生在长上下文任务：低阈值触发压缩后，模型反复重读相同的三页文件，最后用完累计 token 预算。按运行时保存的价格估算，18 次尝试合计约 1.06 美元。
 
 这个实验刻意压低了 compaction 的触发线。样本只覆盖三项任务，结果说明了该配置下的重读和成本问题。要判断日常阈值下的影响，需要用相同任务和判分器另跑一轮。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'eval/configs/A-no-compaction.json · B-compaction.json · C-compaction-todo.json',
+      note: '除 name 与 features 开关外逐字等价的三份递增消融配置',
+    },
+    {
+      path: 'eval/experiment.ts / eval/runtime.ts / eval/experiment-cli.ts',
+      items: [
+        { name: 'prepareExperiment() / assertIncrementalAblation()', note: '强制校验干净工作树与单变量递增约束，按固定种子生成配对随机调度表' },
+        { name: 'runExperiment()', note: '每个 attempt 前重核代码与考题哈希，按整轮软上限持续落盘 experiment.json' },
+      ],
+    },
+    {
+      path: 'eval/report.ts / eval/evidence.ts',
+      items: [
+        { name: 'writeReport() / wilson95()', note: '输出全量 CSV、分层 Wilson 区间、token/USD 中位数与四分位距（IQR）及配对胜负对比' },
+        { name: 'freezeEvidence()', note: '锁定第三部分与第五部分六项端到端实测证据文件的双端 SHA-256 索引' },
+      ],
+    },
+    {
+      path: 'eval/prepare-experiment-cli.ts / report-cli.ts / evidence-cli.ts / experiment.test.ts',
+      note: '命令行参数边界封装与消融校验、随机配对、Wilson 区间单元测试',
+    },
+  ]}
+  changed={[
+    {
+      path: 'package.json',
+      items: [
+        { name: 'experiment:* / evidence:freeze', note: '新增实验冻结、执行、报表生成与跨章证据归档脚本' },
+      ],
+    },
+  ]}
+  summary="功能开关的效果评估从此告别“单次跑通即宣布有效”：递增消融、配对随机顺序、分层区间统计与不可篡改的哈希账本把评测真正变成了可复核的工程实验。"
+/>

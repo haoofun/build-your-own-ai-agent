@@ -3,6 +3,7 @@ title: '03 · Agent Loop：循环直到完成'
 description: '把固定的一次工具往返改成 agent loop，再加入 read_file，让模型能够连续读取文件'
 ---
 
+import AgentTrace from '../../components/AgentTrace'
 import ChapterMilestone from '../../components/ChapterMilestone'
 
 上一章，我们已经完成了一次完整的工具往返：
@@ -540,7 +541,25 @@ claude> 根据这两个文件，这是一个基于Claude AI的CLI应用。以下
   · 1252 in / 406 out · end_turn
 ```
 
-上面的输出我们手动省略了部分内容。可以看到，模型在同一轮里调用了两次工具，拿到两个结果后才给出结论。
+上面的输出我们手动省略了部分内容。可以看到，模型在同一轮里调用了两次工具，拿到两个结果后才给出结论。下面把一次三轮循环（先 `grep` 定位、再 `read_file` 看实现、最后收束回答）放进时间线逐步回放，留意每次 `tool_result` 送回后模型开启的新一轮 `loop · N`：
+
+<AgentTrace
+  client:visible
+  title="agent loop · read-only exploration"
+  subtitle="while (stop_reason === 'tool_use')"
+  autoPlay={false}
+  height={380}
+  events={[
+    { role: 'user', text: 'runAgent 是靠什么条件决定继续循环还是停下的？' },
+    { role: 'assistant', text: '先搜一下 runAgent 的定义位置。' },
+    { role: 'tool_use', name: 'grep', input: { pattern: 'function runAgent', path: 'src' } },
+    { role: 'tool_result', exit: 0, text: 'src/agent.ts:78:export async function runAgent(messages: Message[]): Promise<void> {' },
+    { role: 'assistant', text: '在 src/agent.ts，接着读取具体循环体。' },
+    { role: 'tool_use', name: 'read_file', input: { path: 'src/agent.ts' } },
+    { role: 'tool_result', exit: 0, text: 'while (true) {\n  const response = await callModel(messages);\n  if (response.stop_reason !== "tool_use") return;\n  ...\n}' },
+    { role: 'assistant', final: true, text: 'runAgent 在每轮拿到模型响应后检查 stop_reason：只要等于 "tool_use" 就执行工具并把 tool_result 推回 messages 继续下一轮；一旦变为 "end_turn" 就跳出循环返回。' },
+  ]}
+/>
 
 ## 它只能读，不能写
 
