@@ -3,6 +3,8 @@ title: '06 · 系统提示词与环境感知'
 description: '让 agent 在每次任务开始前读取 cwd、平台、Git 状态与项目指令，并增加一个有界的只读目录工具'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 05 章的 agent 已经能读写代码、跑测试，但它一启动就像被蒙着眼睛扔进了一个陌生目录：不知道当前在哪个路径、是什么操作系统、Git 工作区干不干净，也不知道这个仓库有什么编码约定，每次都得先浪费一两轮调 `bash` 去探路。
 
 这一章我们在每次用户发出指令前现读一份环境快照，连同仓库根目录下的 `CLAUDE.md` 一起组装进 `system` 提示词；同时补一个单层、有数量上限的 `list_files` 工具，让模型能低成本看清目录结构，而不必一上来就递归扫全盘。
@@ -528,3 +530,34 @@ npm run typecheck
 - transcript（运行记录）里没有 `bash` 调用。
 
 然后删掉 `.git` 和 `CLAUDE.md`，再启动一次，确认 CLI 在非 Git 目录、无项目指令时依然能正常对话。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/system.ts',
+      items: [
+        { name: 'buildSystemPrompt()', note: '组装基础行为规范、cwd / 平台 / Git 运行时状态与 CLAUDE.md 项目指令' },
+        { name: 'readRuntimeInfo() / readGitStatus()', note: '在非仓库或命令异常时安全降级，不打断启动' },
+      ],
+    },
+    {
+      path: 'src/system.test.ts',
+      note: '覆盖 CLAUDE.md 截断、不可信包裹标签与非 Git 目录降级（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/env.ts / src/tools.ts',
+      items: [
+        { name: 'listDir() / list_files', note: '新增单层、按字典序排序且带条数上限的只读目录列举工具' },
+      ],
+    },
+    {
+      path: 'src/model.ts / src/agent.ts / src/cli.ts',
+      items: [
+        { name: 'system 参数透传', note: '每次 prompt 前现场读取工作区环境快照并传入模型请求' },
+      ],
+    },
+  ]}
+  summary="现在 agent 一启动就能直接感知当前目录、操作系统、Git 变更与项目级 CLAUDE.md 约定，并能用有界的 list_files 快速摸清目录结构。"
+/>

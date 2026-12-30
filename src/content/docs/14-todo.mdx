@@ -3,6 +3,9 @@ title: '14 · 计划外化：Todo、Plan mode 与 draft'
 description: '用 draft 承载 Todo 与规划模式，让用户先审方案、再按原权限执行，并在 settle 后保存状态'
 ---
 
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 13 章的 Session 能把对话延续到下一次启动，但它只保存 `messages` 和 `usageTotals`。多步任务一拉长，尚未完成的步骤很容易淹没在几十条旧工具输出里，模型做着做着就会漏项。
 
 本章给 `SessionState` 增加 `todos` 和 `planMode` 两个字段。这也是我们第一次在架构上碰到“状态归属”问题：工具在单轮运行中途就能修改需要持久化的状态，但在这一轮 `runAgent` 真正结束并落盘之前，这些改动该算在谁头上？
@@ -109,6 +112,10 @@ plan> disabled; normal tool approvals still apply
 模式状态与 Todo 一样保存在 `SessionState` 里：拒绝方案或按 Ctrl+C 取消本轮不会偷偷替用户关掉规划模式；工具在单轮中途对 `draft.planMode` 的修改，同样要等本轮结束、快照落盘成功后才正式生效。
 
 ## 完整代码增量
+
+<Callout type="info" title="模块布局对照：正文拆分与 code/src/planning.ts">
+为了把 Todo 数据校验与 Plan mode 拦截逻辑拆开讲清，本章正文分别新建 `src/todos.ts` 与 `src/plan-mode.ts`。在仓库的 `code/src/` 参考实现中，`parseTodos` 收拢进了 `session.ts`，`todo_write`、`enter_plan_mode`、`exit_plan_mode` 三个工具工厂与 `settleSession` 则合并为单一模块 `planning.ts`。
+</Callout>
 
 新建 `src/todos.ts`。解析器只挑出白名单里的字段，重新构造对象；Session 和工具输入都要求这些字段存在：
 
@@ -1023,3 +1030,40 @@ Plan mode 同样没有借用任何特殊的模型 API 字段：CLI 用 `SessionS
 模型调用 `exit_plan_mode` 时，工具在 `execute` 内把方案打印给用户确认：拒绝则保持 `draft.planMode = true`，批准则解除规划拦截（后续写入照走常规工具审批）。用户输入 `/plan off` 时则无需经过模型，直接在两轮之间构造并落盘新快照；任何一次快照写入失败，CLI 都会停止推进内存中的 Session 并中止后续输入。
 
 现在主 agent 有了明确且可持久化的计划机制。[下一章](/15-subagents)我们把耗时的全仓调查派给一个上下文全新的只读子 agent。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/todos.ts',
+      items: [
+        { name: 'parseTodos()', note: '校验非空唯一条目、长度上限与最多一个 in_progress 的运行时不变量' },
+      ],
+    },
+    {
+      path: 'src/plan-mode.ts',
+      items: [
+        { name: 'checkPlanMode()', note: '在 beforeToolCall 中拦截一切携带 approval 属性的工具调用' },
+        { name: 'createPlanTools()', note: '提供绑定本轮 draft 的 enter_plan_mode 与需宿主确认的 exit_plan_mode' },
+      ],
+    },
+    {
+      path: 'src/todos.test.ts / src/plan-mode.test.ts',
+      note: '并列 draft 隔离、模式拦截、拒绝保持规划与落盘恢复测试（参考仓库合并为 code/test/planning.test.ts）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/session.ts',
+      items: [
+        { name: 'SessionState.todos / planMode', note: '扩展快照必填字段并提供 createSessionDraft() 单轮副本（参考仓库另整合 planning.ts）' },
+      ],
+    },
+    {
+      path: 'src/tools.ts / src/compaction.ts / src/cli.ts',
+      items: [
+        { name: 'createTodoWriteTool() / /plan', note: '工具结果与 pinned 消息双向 recitation，给 todo_write 预留 4,000 字符压缩事实预算' },
+      ],
+    },
+  ]}
+  summary="长任务的计划与模式开关现在都通过单轮 SessionDraft 承载并在结算后原子落盘：用户可先审阅方案再放开写入，且切换模式无需更换工具表、不破坏缓存前缀。"
+/>

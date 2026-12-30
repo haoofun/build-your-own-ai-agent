@@ -3,6 +3,8 @@ title: '07 · 事件与运行结果'
 description: '把 runAgent 从终端打印器改成可复用 runtime，并守住流式 partial 与已提交 messages 的边界'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 到第 06 章为止，`runAgent` 内部还在直接调 `console.log`，既没开流式输出，返回值也是 `void`。用户在终端前得干等整轮响应结束才看得到字，外层调用方（无论是 CLI、后续的子 agent 还是评测框架）也没法准确知道这一轮究竟是正常答完、撞上了轮数上限，还是中途出了错。
 
 这一章把模型调用切成流式，同时把“推进循环”和“终端打印”彻底拆开：`runAgent` 只管通过 `onEvent` 往外抛事件、在结束时返回结构化的 `RunResult`，怎么把文字和工具状态画到屏幕上全部交给 CLI 处理。
@@ -511,3 +513,32 @@ npm run typecheck
 - **流式中断后不把半截回复写进历史**：只有 `finalMessage()` 完整返回后才向 `messages` 追加 assistant 消息；断流测试断言历史数组保持原状。
 - **杜绝悬空的 `tool_use`**：同一轮所有工具结果先收集齐，再把 assistant 消息与对应的 `tool_result` 用户消息成对写入；遇到 `max_tokens` 等非正常 `stop_reason` 时直接按失败收尾，不把截断的半截参数当作合法回合提交。
 - **退出原因结构化**：调用方直接读取 `RunResult.reason`（如 `'done'`、`'max_turns'`、`'failed'`），不再靠解析终端输出判断运行状态。
+
+<ChapterMilestone
+  changed={[
+    {
+      path: 'src/model.ts',
+      items: [
+        { name: 'callModelAnthropic()', note: '切换为 messages.stream()，通过 onTextDelta 推送增量并在 finalMessage() 后结算完整响应' },
+      ],
+    },
+    {
+      path: 'src/agent.ts',
+      items: [
+        { name: 'AgentEvent / onEvent', note: '解耦循环内核与终端打印，向外发出流式文本、工具启停与回合结束事件' },
+        { name: 'RunResult / maxTurns', note: '返回成对提交的 messages 与结构化停止原因（done / max_turns / failed）' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: '事件订阅打印', note: 'runAgent 内部清零 console.log，改由外层 CLI 统一消费 AgentEvent 输出' },
+      ],
+    },
+    {
+      path: 'src/agent.test.ts',
+      note: '流式断网不污染历史、工具成对提交与 max_turns 退出断言（参考仓库位于 code/test/）',
+    },
+  ]}
+  summary="runAgent 从此脱离终端 I/O 成为纯运行时内核：流式半截输出只走事件展示，只有完整成对的消息才进入历史，每次运行都以明确的 RunResult 收尾。"
+/>

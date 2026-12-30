@@ -3,6 +3,9 @@ title: '12 · 上下文压缩：compaction'
 description: '在合法消息边界手写有损压缩，逐字锚定当前任务，并把已 settle 工具事实确定性带过去'
 ---
 
+import AgentTrace from '../../components/AgentTrace'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 缓存把长前缀的单价打下来了，但上下文占用的窗口体积一分没少。当第 10 章算出的输入水位逼近上限时，就得主动把早先的旧对话压成一段摘要（compaction）。这是全书第一次主动丢弃历史信息——一旦涉及有损改写，“切坏了或者压丢了关键信息怎么办”就比顺风顺水的正常路径更值得小心对待。
 
 ## 能力边界与控制流
@@ -997,3 +1000,64 @@ test('the real loop accepts separate context and root messages', async () => {
 - **粗暴截取最近 N 条切断 `tool_use` / `tool_result` 配对**：枚举切点时直接排除以 `tool_result` 开头的消息边界，并用配对单测锁死。
 - **半截或异常总结混入历史**：总结响应必须满足 `stop_reason === 'end_turn'` 且文本非空，拒绝任何工具调用或截断响应，且总结流不向终端回显。
 - **压缩抹掉早期差分消息后丢失当前环境事实**：压缩重建时直接从当前 `ContextSnapshot` 全量物化一条 pinned 上下文消息，避免下一轮因“磁盘状态未变”而漏发项目规则与环境快照。
+
+下面通过一条长任务时间线回放自动压缩触发前后的循环衔接——留意水位越过阈值时插入的虚线 `compaction` 节点，以及压缩完成后模型带着保留下来的最近上下文与任务锚点继续完成测试闭环：
+
+<AgentTrace
+  client:visible
+  title="context compaction · mid-run handoff"
+  subtitle="watermark >= trigger → compactMessages()"
+  autoPlay={false}
+  height={380}
+  events={[
+    { role: 'user', text: '把 auth 模块里的过期 token 错误码统一改成 TOKEN_EXPIRED，并跑通全部测试。' },
+    { role: 'assistant', text: '先检索所有旧错误码引用并逐个核对调用方。' },
+    { role: 'tool_use', name: 'grep', input: { pattern: 'ERR_EXPIRED_JWT', path: 'src' } },
+    { role: 'tool_result', exit: 0, text: 'src/auth/verify.ts:42: ...\nsrc/auth/refresh.ts:88: ...\n(共 19 处命中，前期已累积多轮读取历史)' },
+    { role: 'compaction', from: '162,400', to: '19,850' },
+    { role: 'assistant', text: '已载入压缩摘要、物化环境快照与原始任务锚点，继续修改剩余的 refresh.ts 并验证测试。' },
+    { role: 'tool_use', name: 'edit_file', input: { path: 'src/auth/refresh.ts', old_string: "'ERR_EXPIRED_JWT'", new_string: "'TOKEN_EXPIRED'" } },
+    { role: 'tool_result', exit: 0, text: 'edited src/auth/refresh.ts' },
+    { role: 'tool_use', name: 'bash', input: { command: 'npm test' } },
+    { role: 'tool_result', exit: 0, text: 'PASS  test/auth.test.ts (14 tests)' },
+    { role: 'assistant', final: true, text: '全部 19 处过期错误码已统一替换为 TOKEN_EXPIRED，14 项认证单测通过。' },
+  ]}
+/>
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/compaction.ts',
+      items: [
+        { name: 'compactMessages()', note: '在合法消息切点将旧历史压为结构化摘要，拼接 pinned 消息、最近窗口与 rootTask 原文' },
+        { name: 'collectSettledFacts()', note: '确定性提取最近 24 条已结算工具事实，防止模型摘要漏掉真实路径与报错' },
+        { name: 'findCutIndex()', note: '向后寻找不拆散 tool_use / tool_result 配对的合法切分边界' },
+      ],
+    },
+    {
+      path: 'src/compaction.test.ts / src/root-input.test.ts',
+      note: '切点配对不变量、双针保留、压缩收益断言与失败回退测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/agent.ts',
+      items: [
+        { name: 'compaction 自动触发', note: '主请求前检测上下文水位，超阈值时先压缩并校验压缩后体积确有下降，总结开销并入 usageDelta' },
+      ],
+    },
+    {
+      path: 'src/model.ts / src/usage.ts',
+      items: [
+        { name: 'maxTokens 透传', note: '允许总结请求单独指定较小的 summaryMaxTokens 上限' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: 'rootTask 与 pinned 注入', note: '把当轮原始用户任务与全量物化的当前环境快照传给压缩重建层' },
+      ],
+    },
+  ]}
+  summary="当长对话逼近窗口阈值时，runtime 能在不破坏工具消息配对的前提下把旧历史有损压缩为摘要，并确定性保住当前环境快照、最近工具事实与原始任务原文。"
+/>

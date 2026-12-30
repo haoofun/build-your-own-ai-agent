@@ -3,6 +3,10 @@ title: '16 · 可靠委托：证据、账本与失败语义'
 description: '让 Task 只接受带可复查证据的完整报告，把 child usage 精确上卷，并为输出、事件与取消建立边界'
 ---
 
+import AgentTrace from '../../components/AgentTrace'
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 15 章证明了子 agent 的整段搜索过程可以折叠成父上下文里的一条 `tool_result`。但“能派出去”离“交回来的东西敢直接用”还差四件事：自然语言报告可能一行代码证据都没附；`max_turns` 或 `no_progress` 等非正常结束仍被当成普通文本交差；子 agent 花掉的 token 只留在诊断日志里；`/cost` 也因此没法给出真实总账。
 
 本章不增加新角色，只收紧现有 `task` 工具的交接（handoff）协议，在 orchestrator-worker 边界上把四条规则立住：什么算成功、什么算失败、账怎么算、取消时怎么停。
@@ -127,6 +131,10 @@ if (result.usageDelta) {
 `tool_end` 和模型看到的，都是 after hook 处理后的完整判别联合。只有 `usageDelta` 是 runtime 从原始结果里取回来的。
 
 然后替换 `src/task-tool.ts`。上一章的输入解析、`assistantText` 和 `createReadOnlyTools` 保留不动。新增下面的证据检查、输出上限和生命周期事件，并用新版 `createTaskTool` 替换旧的工厂函数：
+
+<Callout type="info" title="参考实现对照：code/src/task.ts">
+在仓库的 `code/src/task.ts` 中，对应的工厂函数命名为 `createExplorerTool(callModel, countInputTokens)`，入参采用五字段结构化 `Handoff`（`objective` / `scope` / `known_facts` / `evidence_required` / `non_goals`），返回的证据校验、12,000 字符报告上限、`maxTasks: 2` 配额及 `ToolResult.usageDelta` 上卷语义与下方代码一致。
+</Callout>
 
 ```ts title="src/task-tool.ts"
 import type { RunOutcome } from './agent.js'
@@ -968,4 +976,75 @@ test('abort after execution retains nested usage even when the post hook is skip
 - **前期原型中 parent 只报 2,603 token，explorer 实际消耗 26,639，漏账接近九成**。`ToolResult.usageDelta` 上卷；outer RunResult 与 Session 各只 merge 一次。
 - **explorer 把 compaction 错说在 README 与 node_modules，parent 无从复查**。success 至少要求可定位证据；父 transcript 必须出现独立的 `read_file` / `grep` 复核。
 
+下面的时间线回放了一次完整的父子委托与证据复核：子 agent 内部的多轮 `grep` / `read_file` 被折叠在独立的 `sub-agent` 容器中，父 agent 收到带 `Unverified` 前缀与 `file:line` 引用的报告后，自己调用 `read_file` 核实源码再给出最终结论：
+
+<AgentTrace
+  client:visible
+  title="reliable delegation · explorer handoff"
+  subtitle="parent → child (Read/Grep, maxTurns=6) → parent verify"
+  autoPlay={false}
+  height={430}
+  events={[
+    { role: 'user', text: '查清 compaction 在哪里排除孤立的 tool_result 切点，确认后告诉我行号。' },
+    { role: 'assistant', text: '派一个只读 explorer 在 src/ 范围内定位切点过滤逻辑。' },
+    {
+      role: 'tool_use',
+      name: 'task',
+      input: {
+        objective: 'Locate where compaction excludes cut indices starting with tool_result',
+        scope: 'src/compaction.ts',
+      },
+    },
+    {
+      role: 'subagent',
+      task: 'explorer · Read/Grep · maxTurns=6',
+      events: [
+        { role: 'tool_use', name: 'grep', input: { pattern: 'tool_result', path: 'src/compaction.ts' } },
+        { role: 'tool_result', exit: 0, text: 'src/compaction.ts:74: function startsWithToolResult(...)\nsrc/compaction.ts:92: if (startsWithToolResult(messages[index])) continue' },
+        { role: 'tool_use', name: 'read_file', input: { path: 'src/compaction.ts', offset: 70, limit: 30 } },
+        { role: 'tool_result', exit: 0, text: '74 | function startsWithToolResult(msg) { ... }\n92 | if (startsWithToolResult(messages[index])) continue' },
+      ],
+    },
+    {
+      role: 'tool_result',
+      exit: 0,
+      text: 'Unverified explorer report; check each file:line with Read or Grep before acting.\nCut points starting with tool_result are skipped in findCutIndex at src/compaction.ts:92 using helper startsWithToolResult (src/compaction.ts:74).',
+    },
+    { role: 'assistant', text: '收到子报告，先独立读取 src/compaction.ts:70-98 复核引用。' },
+    { role: 'tool_use', name: 'read_file', input: { path: 'src/compaction.ts', offset: 70, limit: 28 } },
+    { role: 'tool_result', exit: 0, text: '74 | function startsWithToolResult(message: Anthropic.MessageParam): boolean {\n...\n92 |   if (startsWithToolResult(messages[index])) continue' },
+    { role: 'assistant', final: true, text: '已复核源码：src/compaction.ts:74 的 startsWithToolResult 识别含 tool_result 的用户消息，findCutIndex 在第 92 行跳过这类边界以保证工具调用成对保留。' },
+  ]}
+/>
+
 下一部分先按需加载 Skills，再把 stdio MCP 工具接进同一张 Tool Map。两者都沿用现有的 `runAgent`。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/delegation-stop.test.ts',
+      note: '覆盖子任务非 done 拦截、无证据拒收、单轮配额上限、取消透传与账本不重不漏（参考仓库合并于 code/test/task.test.ts）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/tools.ts / src/agent.ts',
+      items: [
+        { name: 'ToolResult.usageDelta / task_event', note: '允许嵌套模型工具向上汇总 token 账单并透传子层事件，主账本与 Session 各只累加一次' },
+      ],
+    },
+    {
+      path: 'src/task-tool.ts',
+      items: [
+        { name: 'extractEvidence() / MAX_REPORT_CHARS', note: '强制要求 done + 非空报告 + file:line 可定位证据，限制单轮最多 2 个子任务并冠以 Unverified 前缀（参考仓库为 code/src/task.ts）' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: '/cost 重新启用', note: '父层、压缩与所有成功/失败子任务的已完成请求全部纳入同一份累计账本' },
+      ],
+    },
+  ]}
+  summary="子 agent 委托从“黑盒传话”升级为可核查、可记账的受控交接：无证据不签收、有配额不失控、每一分嵌套 token 开销都精确汇入会话总账。"
+/>

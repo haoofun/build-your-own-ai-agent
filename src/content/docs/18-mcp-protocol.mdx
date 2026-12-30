@@ -3,6 +3,8 @@ title: '18 · 手写 MCP Client：传输、版本与进程'
 description: '用一个不接 agent 的 legacy stdio vertical slice 跑通逐行 JSON-RPC、初始化、分页、调用、超时、取消与三段关闭'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 17 章沿着“行为文本”这条线扩展了模型；另一条扩展轴，则是让 runtime 接入外部进程提供的可执行工具。
 
 直接引入官方 MCP SDK 只需几行代码，但那样会把最值得亲手摸一遍的底层细节一起遮住：子进程 `stdout` 上究竟流过怎样的字节流、并发请求与响应靠什么对号入座、协议版本在哪一步敲定，以及为什么“工具执行报错”不等于“协议通信出错”。
@@ -988,3 +990,33 @@ npm run mcp:probe -- node fixtures/mcp/legacy-server.mjs
 - **`tools/list` 需要翻页且 server 可能重复 cursor**。cursor 当不透明字符串；缺失才结束；`seenCursors` 加 64 页硬上限同时防重复和永远变化的 cursor。
 
 独立客户端已经能列工具、执行调用并关闭进程。[下一章](/19-mcp-integration)用官方 SDK 把远程工具接入现有的工具表、审批和截断路径。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/mcp-protocol.ts',
+      items: [
+        { name: 'McpStdioClient', note: '基于逐行 JSON-RPC 实现 legacy 2025-11-25 / 2025-06-18 握手、请求配对与超时取消' },
+        { name: 'listTools() / callTool()', note: '支持不透明 cursor 翻页（防环 + 64 页上限），区分工具业务 isError 与协议层异常' },
+        { name: 'defaultMcpEnvironment() / close()', note: '收敛传给第三方子进程的环境变量白名单，并执行 stdin → SIGTERM → SIGKILL 三段回收' },
+      ],
+    },
+    {
+      path: 'src/mcp-probe.ts',
+      note: '不依赖 agent 主循环的独立协议探测脚本，验证真实 stdio 握手、列表与调用',
+    },
+    {
+      path: 'src/mcp-protocol.test.ts',
+      note: 'stdout 日志污染失败、重复 cursor 拦截、两层错误分离与进程回收测试（参考仓库位于 code/test/）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'package.json',
+      items: [
+        { name: 'mcp:probe', note: '新增手写 stdio 客户端实测入口（下一章归档至 examples/mcp-handwritten-client/）' },
+      ],
+    },
+  ]}
+  summary="在不借助任何 MCP SDK 的前提下，我们亲手打通了 stdio 子进程的逐行 JSON-RPC 传输、版本能力协商、游标分页、双层错误分类与三段式进程清理。"
+/>

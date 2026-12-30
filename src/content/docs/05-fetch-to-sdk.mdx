@@ -3,6 +3,7 @@ title: '05 · 从 fetch 到官方 Message SDK'
 description: '换掉手写 HTTP 层，同时把 agent loop 里写死的三处实现拆成入参'
 ---
 
+import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
 
 上一章结束时，我们的 agent 已经能真正改代码了。在一个陌生目录里，它会：
@@ -868,6 +869,10 @@ npm run typecheck
 ```
 
 三毫秒。不联网，不花钱，也不碰你工作区里的任何文件。
+
+<Callout type="info" title="测试目录约定：正文增量与 code/ 参考仓库">
+为了减少跟练时的跨目录跳转，第 05 至 20 章正文统一把 `*.test.ts` 就近放在 `src/` 下；而在仓库的 `code/` 完整参考实现中，全部 23 个测试文件集中放在 `code/test/*.test.ts`（配合 `node --import tsx --test "test/*.test.ts"`），以便第 23 章打包发布时 `tsconfig.build.json` 只编译纯粹的 `src/` 运行时代码。
+</Callout>
 
 但也要说清楚它**没有**证明什么。这里的 `callModel` 被换成了一个从数组里取值的函数，所以 `model.ts` 一行都没有执行。下面这些事，这个测试全都不知道：
 

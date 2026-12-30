@@ -3,6 +3,9 @@ title: '15 · 上下文隔离：最小只读子 agent'
 description: '把 Task 做成调用同一个 runAgent 的普通工具，用 fresh messages 与 Read/Grep 隔离仓库调查'
 ---
 
+import Callout from '../../components/Callout'
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 Todo 能提醒主 agent 还剩哪些步骤，但没法让搜索过程本身变轻。排查陌生代码库时，一连串 `grep` 命中、走弯路的试探、反复翻阅的源文件都会堆进主会话的 `messages`。等真正开始动手改代码，计划虽然还在，宝贵的上下文窗口却已经被调查噪声塞满了。
 
 本章新增一个 `task` 工具。它没有另起一套 runtime，而是直接复用现有的 `runAgent`，只把三样输入换成隔离版本：一份全新的 `messages`、一段收窄过的 `system`，以及一张只包含只读工具的工具表。
@@ -496,6 +499,10 @@ test('a changed call, error or successful result resets the streak', () => {
 
 在 `cli-checkpoint-15` 的 `code/` 目录运行 `npm ci`、`npm run typecheck` 和 `npm test`，可以验证第 15 章代码快照中的历史隔离、只读工具集、委托额度和取消路径。
 
+<Callout type="info" title="快照对照：cli-checkpoint-15 与 code/src/task.ts">
+本章正文先用最简的 `{ description, prompt }` 双字段把父子 `runAgent` 隔离闭环跑通，并将重复失败守卫单独拆成 `src/repeat-guard.ts`。如果你直接切到仓库的 `cli-checkpoint-15` 标签或阅读 `code/src/`，会看到两处整合后的最终形态：一是重复失败守卫已内联进 `code/src/agent.ts`；二是 `code/src/task.ts`（`createExplorerTool`）直接把前文列出的五项委托要素升格为必填 JSON Schema 字段（`objective`、`scope`、`known_facts`、`evidence_required`、`non_goals`），并一步到位包含了第 16 章的 `file:line` 证据校验与单轮最多 2 个子任务的配额限制。
+</Callout>
+
 新建 `src/task-tool.test.ts`。下面这个叙事测试让 child 先 grep，再返回结论。parent 的 messages 最后只能看见 Task 的一条报告，看不见 child 内部的 query 和 tool pair：
 
 ```ts title="src/task-tool.test.ts"
@@ -797,3 +804,34 @@ test('saved planning survives reload, and malformed mode never defaults to writa
 - **child 复用有损 compaction 后摘掉搜索证据，仍流畅答错**。bounded explorer 禁用 compaction，沿用结果截断并固定 `maxTurns: 6`。
 
 隔离已经做到了。但 Task 返回的仍然是一段没法强制复核的文字，child 的账单也还停在 `details` 里。[下一章](/16-delegation)让 ToolResult 带上嵌套的 usage，把成功条件收紧，并把证据、输出上限和取消故障放在一起验收。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'src/repeat-guard.ts',
+      items: [
+        { name: 'createRepeatGuard()', note: '检测连续同参同错调用：执行两次、第三次跳过并注入警告、第四次以 no_progress 终止（参考仓库内联于 agent.ts）' },
+      ],
+    },
+    {
+      path: 'src/task-tool.ts',
+      items: [
+        { name: 'createTaskTool()', note: '用全新 messages、EXPLORER_SYSTEM、maxTurns: 6 与只读工具集启动嵌套 runAgent（参考仓库为 code/src/task.ts）' },
+        { name: 'createReadOnlyTools()', note: '结构上剥离写工具、Todo/Plan 工具、MCP 与递归 task，实现单层只读隔离' },
+      ],
+    },
+    {
+      path: 'src/repeat-guard.test.ts / src/task-tool.test.ts / src/control-flow.test.ts',
+      note: '上下文双向隔离、共享 AbortSignal 穿透与重复失败止损测试（参考仓库位于 code/test/task.test.ts 与 agent.test.ts）',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/agent.ts / src/cli.ts',
+      items: [
+        { name: 'RunOutcome.no_progress 与 task 挂载', note: '主循环接入重复失败守卫，每轮组装带共享取消信号的只读调查工具' },
+      ],
+    },
+  ]}
+  summary="无需发明第二套执行引擎，同一个 runAgent 换上空白历史与只读工具表就成了隔离调查子 agent，海量搜索噪声从此不再挤占主会话窗口。"
+/>

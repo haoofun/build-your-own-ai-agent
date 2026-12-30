@@ -3,6 +3,9 @@ title: '21 · 固定任务集与确定性判分'
 description: '用独立临时副本、显式权限策略和三类确定性 oracle 直接驱动 runAgent，并保存可追溯的结构化 attempt'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+import Steps from '../../components/Steps.astro'
+
 第 20 章让同一次运行在交互终端和日志管道里都能看得清清楚楚。但录屏演示和干净日志只能证明“程序跑通了”，证明不了“改动真的让 agent 变强了”。
 
 本章绕开 CLI 交互外壳，搭建一套直接驱动 `runAgent` 的评测脚手架（eval harness）：每次运行（attempt）先把固定考题仓库复制进全新的临时目录，在里面跑完 `runAgent`，再用确定性判分器（oracle）检验结果，最后把冻结的配置、结构化对话轨迹（transcript）、token 账单和环境元数据一并写进不可覆写的归档目录。本章只负责把这套量尺造准——跑出 `fail`、`timeout` 或 `budget_exceeded` 都是正常现象；功能开关之间的横向对照实验留给第 22 章。
@@ -1761,4 +1764,55 @@ npm run typecheck
 npm run eval -- --config eval/configs/smoke.json
 ```
 
-真实验收分三步走：先用一份指定配置跑完整个任务集，直接检查归档目录而不是只扫一眼汇总表；再随机抽两个 attempt，按 `fixture` hash 还原初始目录，逐条核对结构化工具调用、审批记录、磁盘文件变化与 `usage`；最后故意把某道题的 `timeoutMs` 设成 `1`、美元上限压到不足一次请求，确认 `timeout` 与 `budget_exceeded` 都被单独归类而未混同为普通的 `fail`。本章只要把单次运行的证据链跑实即可——跑出红项不必急着改题或改代码，[下一章](/22-experiments)我们再在此基础上做受控的多轮对照实验。
+真实验收按下面三步执行：
+
+<Steps>
+1. **跑通完整任务集并核查归档目录** —— 用一份指定配置跑完整个任务集，直接打开生成的 run 目录检查文件完整性，不要只扫一眼终端汇总数字。
+2. **抽样还原夹具并对账** —— 随机抽两个 attempt，按记录中的 `fixture` hash 还原初始副本，逐条比对结构化工具调用、审批记录、磁盘结果与 `usage` 账单。
+3. **注入极端超时与预算门限** —— 故意把某道题的 `timeoutMs` 调到 `1`、美元上限压到不足一次请求，确认 `timeout` 与 `budget_exceeded` 都被单独归类，没有混成 agent 自身的 `fail`。
+</Steps>
+
+本章只要把单次运行的证据链跑实即可——跑出红项不必急着改题或改代码，[下一章](/22-experiments)我们再在此基础上做受控的多轮对照实验。
+
+<ChapterMilestone
+  added={[
+    {
+      path: 'eval/types.ts / eval/manifest.ts',
+      items: [
+        { name: 'TaskManifest / EvalConfig', note: '定义带版本号的考题清单、受控路径校验、SHA-256 哈希与显式权限策略' },
+      ],
+    },
+    {
+      path: 'eval/oracles.ts / eval/pricing.ts',
+      items: [
+        { name: 'runOracles()', note: '实现退出码、文件状态与结构化事件轨迹三类确定性判分器' },
+        { name: 'PricingSnapshot', note: '冻结带日期的模型单价表与哈希，支持跨缓存桶精确核算美元成本' },
+      ],
+    },
+    {
+      path: 'eval/run-attempt.ts / eval/cli.ts',
+      items: [
+        { name: 'runAttempt()', note: '在独立 mkdtemp 副本中直接驱动 runAgent，归类七种结局状态并落盘不可覆写归档' },
+      ],
+    },
+    {
+      path: 'eval/tasks/* / eval/configs/* / eval/harness.test.ts',
+      note: '受控考题夹具、冒烟评测配置及涵盖越界拦截、超时、故障注入与环境白名单的自测套件',
+    },
+  ]}
+  changed={[
+    {
+      path: 'src/model.ts / src/env.ts',
+      items: [
+        { name: 'temperature 与环境变量隔离', note: '支持显式冻结采样参数（或记录模型采样限制），允许评测环境收紧子进程环境变量白名单' },
+      ],
+    },
+    {
+      path: 'package.json',
+      items: [
+        { name: 'eval 脚本入口', note: '新增非交互确定性评测命令行入口' },
+      ],
+    },
+  ]}
+  summary="我们拥有了一把不依赖人工盯屏的确定性量尺：每次运行都在干净临时副本中重放，精确分离能力失败、超时、超预算与基础设施故障，并留存可逐项复核的完整档案。"
+/>

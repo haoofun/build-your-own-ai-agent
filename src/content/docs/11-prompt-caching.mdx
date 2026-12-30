@@ -3,6 +3,8 @@ title: '11 · prompt caching：稳定前缀与差分上下文'
 description: '固定 system 缓存断点，把项目与运行时快照按变化追加到消息，并用 usage 区分缓存读取与新增尾部写入'
 ---
 
+import ChapterMilestone from '../../components/ChapterMilestone'
+
 第 10 章算清了每轮请求的输入规模，也暴露出一笔明显的重复开销：由于 Messages API 本身无状态，agent 每跑一轮都要把完整的 `tools`、`system` 和前面所有历史消息重发一遍。只要开启 **prompt caching**，服务端就能把已经算过的前缀缓存下来，后续命中的部分不仅单价大幅下降，首字延迟也会更快（当然，模型实际读到的上下文长度并不会因此变短，真正削减 token 数量要等下一章做压缩）。
 
 但要想真正命中缓存，我们必须先推翻第 06 章组装 `system` 的老办法。
@@ -387,3 +389,33 @@ mock（假的模型响应）只能证明请求结构是对的，不能证明 pro
 
 - **易变环境写进 `system` 导致缓存静默失效**：`system` 收敛为无参常量并打上唯一显式缓存断点；项目指令与运行环境挪入消息侧差分快照，`cache.test.ts` 直接断言请求结构。
 - **每轮无脑重贴环境快照挤占窗口**：对比上次渲染快照，无变化时产生 `0` 个附加块；验收时同时核对 `cache_creation_input_tokens`（仅覆盖新增尾部）与 `cache_read_input_tokens`（随复用历史增长），并把两者一并计入真实上下文水位。
+
+<ChapterMilestone
+  changed={[
+    {
+      path: 'src/system.ts',
+      items: [
+        { name: 'buildSystemPrompt()', note: '剥离易变环境与项目指令，收敛为带显式 cache_control 断点的纯静态块' },
+        { name: 'readContextSnapshot()', note: '读取 CLAUDE.md 与 cwd / 平台 / Git 状态快照' },
+        { name: 'contextUpdateBlocks()', note: '对比前后两份快照，仅输出发生变化的差异文本块' },
+      ],
+    },
+    {
+      path: 'src/model.ts',
+      items: [
+        { name: 'SystemPrompt / cache_control', note: '开启顶层 automatic caching，与静态 system 断点协同复用增长中的历史前缀' },
+      ],
+    },
+    {
+      path: 'src/cli.ts',
+      items: [
+        { name: 'contextSnapshot 跨轮基准', note: '首轮注入完整环境消息，后续轮次只追加变化项，保持历史前缀稳定' },
+      ],
+    },
+    {
+      path: 'src/system.test.ts',
+      note: '断言静态 system 字节恒定与环境快照差分更新（参考仓库另配 code/test/cache.test.ts）',
+    },
+  ]}
+  summary="静态 system 前缀与增长中的对话历史现在都能稳定命中 Prompt Cache，易变的项目规则与 Git 状态改以差分消息按需追加在断点之后。"
+/>
