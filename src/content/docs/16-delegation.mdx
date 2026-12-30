@@ -3,14 +3,9 @@ title: '16 · 可靠委托：证据、账本与失败语义'
 description: '让 Task 只接受带可复查证据的完整报告，把 child usage 精确上卷，并为输出、事件与取消建立边界'
 ---
 
-第 15 章已经证明：child 的整个搜索过程，可以缩成 parent 收到的一条 tool result。但“能委托”不等于“委托回来的结果能用”。现在还有四个问题：
+第 15 章证明了子 agent 的整段搜索过程可以折叠成父上下文里的一条 `tool_result`。但“能派出去”离“交回来的东西敢直接用”还差四件事：自然语言报告可能一行代码证据都没附；`max_turns` 或 `no_progress` 等非正常结束仍被当成普通文本交差；子 agent 花掉的 token 只留在诊断日志里；`/cost` 也因此没法给出真实总账。
 
-- child 的自然语言报告可能一条证据都没有。
-- `done` 之外的停止原因，仍被当成普通文本交回去。
-- child 花的 token 只显示在诊断信息里。
-- `/cost` 只能先停用。
-
-本章不增加更多 agent。它只收紧现有 Task Tool 的返回协议。这里的模式叫 orchestrator-worker（主 agent 派活、worker 干活再交回），交回的那一段文本叫 handoff（交接）。本章要让这次交接在四件事上都有明确规则：什么算成功、什么算失败、花了多少钱、取消时怎么办。
+本章不增加新角色，只收紧现有 `task` 工具的交接（handoff）协议，在 orchestrator-worker 边界上把四条规则立住：什么算成功、什么算失败、账怎么算、取消时怎么停。
 
 ## 能力边界与控制流
 
@@ -31,88 +26,40 @@ parent task tool_use
   → Session 只 merge parent RunResult.usageDelta 一次
 ```
 
-成功条件是 `done + 非空 final text + 至少一条可定位证据`。
+现在子任务只有同时满足 `reason === 'done'`、最终文本非空、且包含至少一条可定位引用（如 `file:line`）时，才算成功返回。
 
-这道检查只是 lint（只看格式的静态检查）。它能让模型少省略证据，但证明不了内容是真的：
-
-- 编一个 `src/foo.ts:1`，能过正则。
-- 甚至 `example.com:8080` 这种长得像路径的东西，也可能过正则。
-
-所以 parent 仍要自己重新调用 `read_file` 或 `grep`。目前“必须复查”只写在工具 description 里，再靠真实验收来检查，runtime 没有强制。
-
-报告能复查，降低了“只能相信一段流畅文字”的风险。但它没有解决 prompt injection（文件内容里藏着诱导模型的指令）。仓库文件仍是不可信输入。child 可能引用一段真实存在、却带着诱导指令的文本。
+当然，这层正则校验只是一道格式 lint，能逼着模型别交空洞结论，却证伪不了内容——随手编一个 `src/foo.ts:1`，甚至像 `example.com:8080` 这样的字符串都能过关；就算引用的文件真实存在，里头也完全可能夹带诱导性的注释。因此父 agent 拿到报告后，仍必须亲自调 `read_file` 或 `grep` 核实关键位置（目前这条复核要求写在工具 description 里并由端到端验收把关，runtime 不做硬拦截）。
 
 ### 账本怎样不重不漏
 
-`ToolResult` 第一次带上一个可选字段 `usageDelta`。原因是 Task 是唯一一个会在工具执行期间再去调用模型的 Tool。父 run 的用量公式是：
+`task` 是整个系统里唯一一个会在工具 `execute` 期间发起模型请求的工具。为了把这笔开销接回主账本，`ToolResult` 新增一个仅在 runtime 内部流转的可选字段 `usageDelta`。父循环单轮运行的总用量满足：
 
 ```text
 parent RunResult.usageDelta
-  = parent 自己所有已完成的主模型调用
+  = parent 自身已完成的主模型调用
   + parent compaction 的 summary 调用
-  + 每个 Task child RunResult.usageDelta（各加一次）
+  + 每个 Task child 的 RunResult.usageDelta（无论成功失败，各加一次）
 ```
 
-关于这个公式，有三点要说明：
+这里有三个容易算错的边界值得留意：第一，当前子 agent 关掉了 compaction，但即便日后打开，子层的总结开销也已经包在子 `RunResult.usageDelta` 里，父层照样只累加一次；第二，CLI 落盘时只把父层的 `RunResult.usageDelta` 合并进 `SessionState.usageTotals`，不再单独加子层；第三，子报告写进父 `messages` 后，会作为输入参与父层下一轮模型推理——那部分新增的 input token 是父模型实打实发生的新计算，理应计入父层下一轮响应，不属于重复记账。
 
-1. 本书里 child 的 compaction 是关掉的。以后如果打开，child 的 `RunResult.usageDelta` 已经包含 child 的总结用量，父层仍然只加一次 child 的总数。
-2. CLI 最后只把 parent 的 `RunResult.usageDelta` merge 进 `SessionState.usageTotals`。
-3. Task 报告会成为 parent 下一次请求的输入，这会产生新的 token。那是另一次真实的模型计算，应该算进 parent 后续那次 response 的 usage。这不是把 child 重复算了一遍。
+### 为什么子报告不进 Compaction 特权槽
 
-### Task 报告不是确定性 memory
+第 14 章给 Todo 在 `CompactionDetails` 里留了 4,000 字符的专属槽位，但 `task` 报告不享受这种优待。差别出在可信度上：Todo 是经过 schema 与状态不变量校验的运行时事实，而刚刚通过格式检查的子报告，本质上仍是父层尚未复核的模型陈述。如果把它永久钉在压缩摘要里，就等于把未经核实的二手结论抬成了确定性事实。
 
-第 14 章的 Todo 在父层 compaction 时有固定槽位，还有 4,000 字符的摘录。Task 报告不享受这个待遇。原因是两者的可信度不同：
+更合理的生命周期是顺其自然：`task` 刚返回时，完整报告躺在 `recent messages` 里，足够父 agent 立即按图索骥去读源码；等父 agent 自己跑过 `read_file` / `grep`、改完代码、更新了 Todo，真正可靠的证据链就已经沉淀到了父层自己的工具事实中；再往后旧报告退化为普通的 800 字符工具摘录，直至滑出 24 条窗口被自然淘汰。正因如此，所有成功返回的交接文本都统一冠以 `Unverified` 前缀。
 
-- Todo 是 runtime 已经确认的当前状态。
-- 通过证据检查的 Task 报告，仍然只是父层没复核过的模型报告。
+### 给只读调查套上多层预算上限
 
-如果把 Task 报告永久放进 `CompactionDetails`，就等于把一段不可信的陈述抬成了确定事实。
+除了沿用第 10 章的单次工具输出截断、`maxTurns: 6` 和禁用 compaction，本章给每个子 agent 的最终交接报告加上 12,000 字符上限，同时在父循环一侧加上单次运行最多启动 `maxTasks: 2` 个子任务的配额。不管父模型在一次响应里并发塞进几个 `task` 调用，还是收到 `isError` 后不死心继续重派，真正拉起子循环的次数最多只有两次；第三个起的 `task` 直接原地返回 `isError`，零模型开销。
 
-Task 报告的保留过程是这样的：
+由于父循环按顺序串行执行同一轮里的多个 `tool_use`，预算边界非常清晰：单次父运行底下最多发生 `2 × 6 = 12` 个子逻辑轮（单轮内部若遇瞬时网络抖动仍可能有有限次 SDK/HTTP 重试）；一旦用户在第一个子任务期间按下 Ctrl+C，共享的 `AbortSignal` 会在下一个工具启动前直接收掉父循环，排在后面的委托不会再被拉起。需要说明的是，轮数与字符上限属于结构化限流，并非精确到美分的硬上限——输入长度随上下文增长，真实花费仍以结算后的 `usage` 为准，中途异常中断而未返回完整 `usage` 的失败请求也需另行对账。
 
-1. Task 刚返回时，完整报告还在 recent messages 里。parent 有机会立刻复查。
-2. 复查得到的 Read/Grep tool result、因此产生的代码修改、Todo 状态，才进入可以长期依赖的证据链。
-3. 报告变旧之后，可以走通用的 800 字符摘录，甚至被 24 条事实窗口淘汰。
-
-所以成功结果始终带 `Unverified` 前缀。这不是忘了处理，而是按可信度决定留不留。
-
-### bounded explorer 的预算不是一张空白支票
-
-bounded explorer 指的是有上限的只读调查 child。child 的限制如下：
-
-- 沿用第 10 章的单个工具结果截断。
-- `maxTurns: 6`。
-- 本章新加：最终报告最多 12,000 字符。
-- 不进入有损的 compaction。
-
-父 run 再加一条 `maxTasks: 2`。不管模型在一次响应里批量发出多少个 Task，也不管它收到 `isError` 后是否继续重派，实际启动的 child 最多两个。
-
-当前 parent loop 按 tool use 的顺序执行。所以同一响应里的两个 Task 是一个接一个跑的，不是并行 fan-out（同时派出多个任务）。由此可以算出：
-
-- 每个 child 最多六轮模型调用。
-- child 逻辑轮的总上限是 `2 × 6`。
-- 一轮内部仍可能有有限次重试，所以底层请求次数不能直接按十二次算。
-- 第三个 Task 返回 `isError`，没有 child usage。
-- 取消第一个 Task 时，同一个 signal 会在下一个准备好的调用执行前终止 parent，余下的委托不再启动。
-
-“并行调度器明确延后”不是说模型不会批量生成 Task。模型会批量生成，只是 runtime 目前只给这些调用串行、有上限的语义。
-
-这些仍是粗粒度的预算，不是精确的美元硬上限。每轮 input 会随历史变长，最终花费仍以 usage 为准。本章做的是这几件事：
-
-- 限制每个 child 的逻辑轮数。
-- 限制每个 parent run 能启动的 child 数。
-- 限制单次工具结果和 handoff 文本的大小。
-- 拿到完整 usage 的消耗，全部归账。
-
-没返回完整用量的失败请求，仍需要另外对账。
-
-`EXPLORER_SYSTEM` 在不同 Task 之间是同一段文字。但 Read/Grep 的工具定义加上这段 system，远短于 Haiku 4.5 最低可缓存前缀的 4,096 token。所以单独给 system 加 breakpoint（缓存断点）只会被静默跳过。
-
-child 的历史在后面几轮里涨过这条最低线之后，顶层 automatic caching 才有可能命中，而且仍要看 cache usage 字段来确认。child 也读不到 parent 的 cache，因为两边的 tools、system 和 messages 前缀都不一样。
+顺带一提，虽然所有子任务共用同一段 `EXPLORER_SYSTEM` 与 `read_file` / `grep` 定义，但这两项加起来远不到 Haiku 4.5 最低可缓存前缀（4,096 tokens），单独给子 `system` 打显式缓存断点只会被服务端静默跳过。只有当子任务跑到后几轮、累积历史越过最低门槛后，顶层的 automatic caching 才可能开始命中；又因为父子两边的 `tools`、`system` 和 `messages` 前缀完全不同，子任务也无法借用父会话的缓存。
 
 ## 完整代码增量
 
-先改 `src/tools.ts`，让内部 Tool 结果能带嵌套的 usage。模型能看到的部分仍是第 08 章的判别联合（用一个字段区分成功和失败两种形状）。`usageDelta` 只在 runtime 内部往上汇总，不进 prompt：
+先在 `src/tools.ts` 里扩展内部返回类型：模型可见的部分保持第 08 章的成功/失败判别联合不变，额外的 `usageDelta` 只供 runtime 向上汇总账本，不进入发给模型的文本：
 
 ```ts title="src/tools.ts"
 import type { Usage } from './usage.js'

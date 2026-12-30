@@ -3,129 +3,57 @@ title: '07 · 事件与运行结果'
 description: '把 runAgent 从终端打印器改成可复用 runtime，并守住流式 partial 与已提交 messages 的边界'
 ---
 
-第 06 章的 `runAgent` 仍然直接往终端打印。调用方只能靠猜，判断这次 run 有没有完成。
+到第 06 章为止，`runAgent` 内部还在直接调 `console.log`，既没开流式输出，返回值也是 `void`。用户在终端前得干等整轮响应结束才看得到字，外层调用方（无论是 CLI、后续的子 agent 还是评测框架）也没法准确知道这一轮究竟是正常答完、撞上了轮数上限，还是中途出了错。
 
-本章只做一件事：
-
-- runtime 发出事件，并返回一个 `RunResult`；
-- CLI 负责把事件画到终端上；
-- 同时把模型调用改成流式。
+这一章把模型调用切成流式，同时把“推进循环”和“终端打印”彻底拆开：`runAgent` 只管通过 `onEvent` 往外抛事件、在结束时返回结构化的 `RunResult`，怎么把文字和工具状态画到屏幕上全部交给 CLI 处理。
 
 ## 能力边界与控制流
 
 ```text
-SDK stream ──text delta──> onEvent(text_delta) ──> CLI renderer
+SDK stream ──text delta──> onEvent(text_delta) ──> CLI 输出
      │
      └──finalMessage()──> 完整 Message ──> messages / tool dispatch
 
 runAgent() ──> RunResult { messages, usageDelta } & RunOutcome
 ```
 
-本章不做 spinner（加载动画）、流式 Markdown，也不做事件总线。最小的事件只有四种：`text_delta`、`tool_start`、`tool_end`、`run_end`。
+事件集先压到最简，只保留 `text_delta`、`tool_start`、`tool_end` 和 `run_end` 四种。这里最关键的一条状态边界，是**屏幕上的即时流式片段不等于已提交的对话历史**：`text_delta` 只是为了让人不用干等；只有等 `stream.finalMessage()` 完整收尾、确认响应合法之后，整条 assistant 消息才有资格写进 `messages`。如果网络在吐了半句话时断掉，屏幕上可以留着那半句残文，但 `messages` 里绝不能混进半截残缺记录。
 
-屏幕上显示的 partial（生成到一半的片段）只是临时显示。只有 `finalMessage()` 成功返回之后，完整的 assistant message 才能进入历史。
+### SDK 在背后怎样拼出 `tool_use`
 
-### SDK 在背后怎样拼出 tool use
-
-Messages API 的一条典型流，不是不断吐出完整的 Message，而是一组有顺序的 SSE（服务器推送事件）：
+Anthropic 的流式接口推过来的是一串按顺序到达的 SSE 事件，而不是每次推一整条消息：
 
 ```text
-message_start                         input usage 可见
-  → content_block_start               text / tool_use block 开始
+message_start                         初始 input usage 可见
+  → content_block_start               text 或 tool_use 块开始
   → content_block_delta × N
-      ├─ text_delta                   文本片段
-      └─ input_json_delta             tool input 的 partial_json
+      ├─ text_delta                   文本增量
+      └─ input_json_delta             工具参数的 JSON 字符串碎片
   → content_block_stop
-  → message_delta                     stop_reason、最终 output usage
+  → message_delta                     stop_reason 与最终 output usage
   → message_stop
 ```
 
-工具调用的参数是这样一点点到达的：
+文本碎片收到就能直接往终端印，但工具调用不一样：`content_block_start` 刚来时 `input` 还是空的，随后的 `input_json_delta` 是一片片切碎的 JSON 字符串，单拿任何一片去 `JSON.parse` 都会报错。SDK 的 `client.messages.stream()` 已经在内部帮我们按块索引攒齐缓冲区并在 `finalMessage()` 里还原出完整的 `Message`（连同最终结算的 `usage` 与 `stop_reason`）。因此我们只监听 `'text'` 事件做实时回显，工具派发和历史入账一律等 `finalMessage()` 落定后再做；倘若单次生成撞上了 `8192` 的输出上限导致 `stop_reason === 'max_tokens'`，半截工具参数同样不能入账执行，直接按异常停止收尾。
 
-1. tool use 刚开始时，`input` 可能还是 `{}`。
-2. 后面的 `input_json_delta.partial_json` 只是 JSON 字符串的碎片。单独一片，不保证能 `JSON.parse`。
-3. SDK 按 index 把同一个 block 的碎片追加进缓冲区。block 完成后，SDK 提供解析好的 `input`。
-4. `finalMessage()` 最后返回拼好的完整 Message。
+### 顺手守住 `thinking` 块的搬运不变量
 
-所以本章只订阅 `text` 用于即时显示。工具参数始终从最终的 Message 里读。
+目前我们见到的 assistant 内容块只有 `text` 和 `tool_use`。但如果读者把模型换成开启了扩展思考（extended thinking）的配置，响应里还会多出带签名的 `thinking` 块和加密脱敏的 `redacted_thinking` 块。
 
-usage 也不是一开始就全部拿得到：`message_start` 带着输入侧的计数，`message_delta` 再更新最终的输出计数。本章统一从 `finalMessage()` 取用量，第三部分再拆开看 cache usage。
+Anthropic 协议把“从模型开始思考、连续调用多轮工具直到最后给出回答”视为同一个完整的 assistant 回合。在这个回合结束前，前面所有 `thinking` 和 `redacted_thinking` 块都必须**原封不动、不改顺序、不漏字段**地跟着历史带回给 API，否则下一轮请求当场就会收到 `400` 报错。很多人写 agent 时习惯按 `block.type` 把 `text` 和 `tool_use` 挑出来重新拼一个干净数组再 `push` 进历史，这恰恰会把思考块和签名洗丢。
 
-### thinking 块与本 loop 的关系
-
-到目前为止，assistant 的内容块只有两种：`text` 和 `tool_use`。
-
-如果换成一个开启了 extended thinking（扩展思考）的模型，会多出两种：
-
-- `thinking`：带一个 `signature` 字段；
-- `redacted_thinking`：带一个不透明的 `data` 字段。
-
-它们不是给人看的装饰，而是必须原样搬回去的凭证。
-
-这条约束来自一个容易被略过的定义：**整个 tool use 循环，在模型看来是一个 assistant turn**，而不是很多个。在这个 turn 结束之前，里面的 thinking 块必须原封不动地回传：
-
-- 不能重新排序；
-- 不能编辑；
-- 不能只回传一部分。
-
-否则请求会返回 400，被直接拒绝。turn 进行到一半时，也不能切换思考开关。切了不会报错，但那一次请求会悄悄地不再思考。
-
-本章的 loop 恰好满足这条约束。但要说清楚它为什么满足：
+我们的循环直接把 `message.content` 原样整块推入 `messages`：
 
 ```ts
 messages.push({
   role: 'assistant',
-  content: message.content, // 整块搬运，不做任何过滤
+  content: message.content, // 原样保留全部内容块与签名
 })
 ```
 
-`message.content` 是整块推回历史的，thinking 块连同 signature 也就一起进去了。这是“只提交 `finalMessage()`”这条规则顺带的结果，并不是专门为 thinking 设计的。
+正是这句“不做多余拆装”的写法，天然保住了思考模型的协议凭证。后面第 12 章做上下文压缩（决定从哪条消息下刀切分）和第 13 章做 JSONL 会话落盘校验时，也都要继续守住这条红线，并且把 `thinking` 与 `redacted_thinking` 成对纳入白名单。（顺带一提，不同代际的 Claude 模型对历史回合思考块的自动清理与计费策略略有差异，切换模型时需留意官方计费文档。）
 
-之所以要把它写下来，是因为**反过来的写法看上去更自然**：任何“按 type 挑出需要的块，再重新拼一个 assistant content”的代码，都会破坏它。第 12 章的压缩和第 13 章的持久化都要正面回答这个问题，而且两章的答案不一样。
-
-这里有两个配套的陷阱：
-
-- 只判断 `block.type === 'thinking'`，会**悄悄丢掉** `redacted_thinking`。这两种块必须一起处理：过滤、序列化、校验，都不能只写一半。
-- 历史里的 thinking 块保留多少，不同模型不一样。较新的 Opus 和 Sonnet 会保留历史上各个 turn 的 thinking 块，并按 input 计费。本书用的 Haiku 4.5 及更早的模型，只保留最后一个 turn，更早的块由 API 自动去掉，你不需要、也不应该自己动手删。换模型时要重新核对这一条：它影响的是账单怎么算，不只是行为细节。
-
-### 本书为什么不默认打开 thinking
-
-打开它要付三样代价，而这三样恰好都和前面刚建立的东西有关：
-
-- **token 上限**：`budget_tokens` 最小是 1024，而且必须小于 `max_tokens`（只有 interleaved thinking 例外）。当前的 `max_tokens: 8192` 在数值上已经容得下合法的 budget。但本章仍然不启用 thinking，因为它会改变事件、历史和缓存的行为。不能因为上限够用，就顺手打开。
-- **计费**：thinking token 按 **output** 计费。第 10 章要帮你建立的成本感觉，前提是模型不思考。要知道其中多少是内部推理，只能看 `usage.output_tokens_details.thinking_tokens`。
-- **采样参数受限**：在较新的模型上，只要 `temperature`、`top_p`、`top_k` 不是默认值，请求一律返回 400，和开不开思考无关。在较老的模型上，开启思考之后 `temperature` 和 `top_k` 不能用。第 21 章有一条规则是冻结 temperature，这条规则会因此多一个边界条件。
-
-所以本书的立场是：**协议上无条件兼容，是否启用由你选。**
-
-- 正文的 `model.ts` 不打开 thinking。
-- 但凡是会碰到内容块的地方，都必须假设这两种块可能出现：压缩时怎么切、Session 怎么校验、子 agent 怎么搬运历史。
-
-理由很简单：兼容它只要十几行代码；不兼容的话，读者换个模型就会丢掉整份会话历史。第 13 章会展示这个失败的具体样子。
-
-想自己试，只改 `callModelAnthropic` 里的这一处，其余代码一行不动：
-
-```ts
-const stream = client.messages.stream({
-  model: MODEL,
-  max_tokens: 4096, // 必须大于 budget_tokens
-  thinking: {
-    type: 'enabled',
-    budget_tokens: 2048, // 下限 1024
-  },
-  // 开启后不要再传 temperature / top_k
-  system: request.system,
-  messages: request.messages,
-  tools: request.tools,
-  tool_choice: {
-    // 手动思考模式只接受 auto 或 none，不能强制某个工具
-    type: 'auto',
-    disable_parallel_tool_use: false,
-  },
-})
-```
-
-屏幕上不会有任何变化。本章只订阅了 `text` 事件，思考过程一个字也不会显示。让它显示出来，是第六部分 renderer（渲染器）的事；让它不被弄坏，从这一章就开始了。
+本书默认不在 `src/model.ts` 里打开 `thinking`，原因很实在：思考 token 按输出单价计费，启用后 `budget_tokens`（最低 1024）与 `max_tokens`、`temperature`（思考模式或新模型下非默认采样参数会受限）都有额外耦合，还会干扰后面我们直观观察基础缓存与评测开销。但代码在协议层全程保持无条件兼容——你想体验时，只需在 `client.messages.stream()` 参数里加上 `thinking: { type: 'enabled', budget_tokens: 2048 }`（由于当前渲染层只订了 `text` 事件，思考过程不会印到屏幕上，但整个工具循环和历史校验都能照常跑通）。
 
 ## 完整代码增量
 
@@ -580,16 +508,6 @@ npm run typecheck
 
 ## 已验证的边界
 
-- **流中断后把半句写进历史**。只提交 `finalMessage()`；中断测试断言 messages 不变。
-- **`tool_use` 已入历史但结果缺失**。先暂存全部结果，再原子 push assistant/user 配对。
-- **max turns 只能靠解析日志判断**。`RunResult.reason === 'max_turns'`。
-
-## 章末修正：输出上限也会影响事件的含义
-
-后来把主请求的 `max_tokens` 从 1024 提高到了 8192，给带着整份文件 JSON 的工具调用留出空间。
-
-这里要记住的不是“上限越大越好”，而是：输出上限、`stop_reason` 和历史提交，必须放在一起设计。
-
-- 8192 只是降低了常见的截断概率。
-- 真的遇到 `max_tokens` 时，仍然要有单独的收尾处理。
-- 不能把半截的可见输出当成一个完整的 assistant turn。
+- **流式中断后不把半截回复写进历史**：只有 `finalMessage()` 完整返回后才向 `messages` 追加 assistant 消息；断流测试断言历史数组保持原状。
+- **杜绝悬空的 `tool_use`**：同一轮所有工具结果先收集齐，再把 assistant 消息与对应的 `tool_result` 用户消息成对写入；遇到 `max_tokens` 等非正常 `stop_reason` 时直接按失败收尾，不把截断的半截参数当作合法回合提交。
+- **退出原因结构化**：调用方直接读取 `RunResult.reason`（如 `'done'`、`'max_turns'`、`'failed'`），不再靠解析终端输出判断运行状态。

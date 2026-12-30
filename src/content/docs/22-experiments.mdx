@@ -3,24 +3,13 @@ title: '22 · 对照实验与证据收口'
 description: '冻结递增消融配置与任务版本，在配对随机顺序下重复运行，并同时报告通过率区间、token、成本和跨 Part 证据'
 ---
 
-第 21 章已经能生成可信的单次 attempt。但“一次通过”仍然可能只是模型采样碰巧顺利。
+第 21 章已经能产出一份完整可追溯的单次运行记录，但“跑过一次”很有可能只是采样运气好。要把功能开关的实际取舍看清楚，我们需要一套受控的对照实验流程：先在干净代码树上冻结基准计划（baseline），再把同一批考题重复送进三份递增消融配置里：
 
-本章先冻结 baseline（作为对照基准、之后不再改动的那次运行），再把同一批任务重复送进三份递增的配置：
+- **A（`A-no-compaction`）**：同时关闭 compaction 与 Todo。
+- **B（`B-compaction`）**：在 A 的基础上只打开 compaction。
+- **C（`C-compaction-todo`）**：在 B 的基础上再叠加 Todo。
 
-- A：关闭 compaction 和 Todo。
-- B：在 A 的基础上，只增加 compaction。
-- C：在 B 的基础上，再增加 Todo。
-
-每个 task 的每次 repetition（重复）组成一个配对 block。三份配置在 block 内的运行顺序是打乱的。如果实验暴露了真实的 agent bug，修复要先保留 baseline，再用新 commit 另跑一轮。
-
-和上一章相比，本章新增的是实验规则和汇总方式：
-
-- task 按 `long-context`、`multi-step`、`general` 分层。
-- 通过率报告 Wilson 区间。Wilson 区间是根据“通过几次、一共几次”算出的通过率范围，样本越少，范围越宽。
-- token 和 USD 报中位数和四分位距（IQR，中间一半数据所在的范围）。
-- A→B、B→C 只比较同一个 pair 里的结果。
-
-结果可能是正向、负向，也可能看不出差异。不预设一定会出现哪一种。
+每道考题的每一次重复（repetition）构成一个配对块（paired block），三份配置在块内的出场顺序用固定随机数种子打乱，以此熨平缓存冷热与服务端时段波动。汇总报告按 `long-context`、`multi-step`、`general` 三个任务层分别统计：通过率给出 Wilson 置信区间（样本量越少区间自然越宽，避免把 `8/10` 对 `7/10` 武断解读成优劣定论），token 与美元开销给出中位数与四分位距（IQR），`A → B` 与 `B → C` 的胜负比较则严格限制在同一个配对块内进行。实验结果可能正向、负向，也可能在当前题集上拉不开差距，报告只如实呈现分布。
 
 ## 能力边界与控制流
 
@@ -47,30 +36,13 @@ report
   → infra / invalid / aborted 单列，不从磁盘删除
 ```
 
-配置是递增的，但这不等于证明了因果。provider 的负载、模型后端的变化、任务数量，仍然会影响结果。
-
-配对和随机顺序只做两件事：
-
-- 把能控制的偏差压小。
-- 让比较的单位从“两个总分”回到“同一个 task 的同一次 repetition”。
-
-所以报告保存区间和原始 attempts，不会把 `8/10` 和 `7/10` 直接写成谁好谁坏。
-
-修 agent 也不是不允许。如果某个红被归为真实的 `agent_defect`，按这个顺序处理：
-
-1. 先保留原来的 run，作为 baseline。
-2. 在新 commit 下生成 successor plan（接替原计划的新计划）。
-3. 新 plan 的 task / fixture / config / pricing hash 必须和 baseline 一致，只有 git SHA 和 plan ID 改变。
-
-旧 plan 绑定的是旧 SHA，本来就不允许在新 commit 上直接重跑。如果是题目本身错了，就增加 task version，另建新 plan。旧结果标成 `invalid_task`，但继续保留。
-
-缓存、Skills 和 MCP 的端到端探针单独运行。A/B/C 实验观察的是固定任务上功能开关的影响，两个结果回答的问题不同。
+递增消融加配对乱序能把实验者手头可控的偏差压到最小，但依然不等同于严格的因果证明（云端推理后端的瞬时负载与考题代表性仍在影响结果）。如果在跑实验时真的揪出了 agent 自身的代码缺陷，标准动作不是覆盖重跑，而是保留原始归档作为 baseline，提交修复后在新的 git SHA 下生成一份继任计划（successor plan）——新计划的考题、夹具、配置与价格表 hash 必须与 baseline 完全一致，唯独更新代码 commit 与计划 ID。反过来，如果发现是某道考题的判分规则写错了，则应递增考题版本号另起新计划，旧记录标为 `invalid_task` 留档备查。至于缓存命中、Skills 与 MCP 的端到端探针，因为回答的是协议与集成正确性而非任务通过率，继续作为独立验收项运行，在最终证据索引里汇总归档。
 
 ## 完整代码增量
 
-当前的预算预检有一个已经核对过的问题。后面 `worstCaseUsd` 的实现只是把每个 attempt 的软门限加起来，没有算上末次调用可能超出的费用。所以它目前只是静态的预算估算，达不到“严格最坏费用”的目标。这里先标明待修复，不靠字段名承诺硬上限。
+（注：准备阶段的静态预算汇总字段 `worstCaseUsd` 目前直接把单次 `maxUsd` 软上限相加，尚未把每个 attempt 末次飞行请求可能超出的那一点余量算进去，因此它本质上是整轮软上限的静态预估，真正兜底靠运行期的已结算账本拦截。）
 
-三份 config 除了 `name` 和 `features` 以外完全一致。A：无 compaction；B：A + compaction；C：B + Todo。
+三份配置文件除 `name` 与 `features` 外逐字相同：
 
 ```json title="eval/configs/A-no-compaction.json"
 {

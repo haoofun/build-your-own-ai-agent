@@ -1,57 +1,289 @@
 ---
 title: '23 · 发布与诚实边界'
-description: '检查 npm 安装包的文件范围，在干净环境安装并运行无密钥的 CLI 冒烟测试。'
+description: '收敛编译产物与 tarball 文件白名单，在断网容器里跑通无密钥安装冒烟，并复盘全书系统的能力边界。'
 ---
 
-开发时用 `npm run dev` 可以直接跑 TypeScript。安装后的用户只有一个 tarball 和一条 `byoaa` 命令。测试要从这两个入口各走一遍，才能发现构建漏文件、全局命令打不开和运行依赖缺失的问题。
+import ChapterMilestone from '../../components/ChapterMilestone'
 
-## 声明安装入口
+开发阶段我们在仓库里敲 `npm run dev`，靠 `tsx` 直接加载 TypeScript 源码，工作目录下还躺着测试夹具、评测快照和随手建的 `.env`。但当别人把你的项目当成一个命令行工具安装时，他拿到的只有一个压缩包和一条全局命令 `byoaa`。
 
-参考实现把 TypeScript 编译到 `dist/`，保留 CLI 的 shebang，并在 `code/package.json` 里声明下面这些字段：
+从“作者本机能跑”到“陌生环境装完能用”，中间最容易翻车的地方往往不在核心算法，而在打包漏了编译产物、误把本地会话日志或密钥打进了 tarball、忘了保留可执行入口的 shebang，或者把某个运行期依赖错放进了 `devDependencies`。这一章把交付链路收好口，并用两套职责分明的冒烟测试做最终验收。
 
-```json
+## 独立编译配置与安装入口
+
+平时跑类型检查的 `tsconfig.json` 开着 `"noEmit": true`，并且包含了测试与评测目录。打包发布时，用户机器上不需要测试代码和 source map，我们单独准备一份只面向 `src/` 的 `tsconfig.build.json`：
+
+```json title="tsconfig.build.json"
 {
-  "type": "module",
-  "bin": { "byoaa": "./dist/cli.js" },
-  "files": ["dist/", "README.md", "LICENSE"],
-  "engines": { "node": ">=22" },
-  "os": ["darwin", "linux"]
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": ["src/**/*.ts"],
+  "exclude": [
+    "src/**/*.test.ts",
+    "src/**/__fixtures__/**"
+  ]
 }
 ```
 
-`bin` 告诉 npm 全局安装后要提供什么命令。`files` 控制 tarball 应该包含的范围。构建用的 TypeScript、测试和评测 fixture 留在源码仓库，运行中的会话和配置留在用户自己的工作目录。
+每次构建前必须先清空旧的 `dist/`，否则重命名或删掉的旧模块会残留在目录里，被 `npm pack` 一并收走。构建脚本保持极简，不套复杂的打包器，直接保留与源码一一对应的 ESM 产物，报错堆栈也能一眼对上章节代码：
 
-## 验证实际的 tarball
+```js title="scripts/build.mjs"
+import { rm } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
 
-在[参考实现](https://github.com/haoofun/build-your-own-ai-agent/tree/cli-reference-v1.0.0/code)的 `code/` 目录运行：
+await rm(new URL('../dist/', import.meta.url), { recursive: true, force: true })
+const result = spawnSync('tsc', ['-p', 'tsconfig.build.json'], { stdio: 'inherit', shell: false })
+if (result.error) throw result.error
+process.exitCode = result.status ?? 1
+```
+
+在 `src/cli.ts` 第一行保留 `#!/usr/bin/env node` 后，`tsc` 会原样把它带进 `dist/cli.js`。接着在 `package.json` 里用 `bin` 声明全局命令名，并用 `files` 白名单锁死允许进包的路径：
+
+```json title="package.json"
+{
+  "name": "build-your-own-ai-agent",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "byoaa": "./dist/cli.js"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ]
+}
+```
+
+依赖划分也要在此时复核一遍：只有 `@anthropic-ai/sdk`、`@modelcontextprotocol/client` 和终端宽度计算用的 `string-width` 留在 `dependencies`，`typescript`、`tsx`、`zod` 和测试用的 `@modelcontextprotocol/server` 全部留在 `devDependencies`，避免用户安装 CLI 时拖下一大堆编译期包。
+
+## 用脚本审计真实的 tarball 清单
+
+光写 `files` 白名单还不够保险——一旦有人在调试时往 `dist/` 里落了临时文件，或者误改了配置，肉眼很难在发版前察觉。我们在 `scripts/check-pack.ts` 里直接调用 `npm pack --json --dry-run --ignore-scripts`，对即将打出的文件表做硬性断言：
+
+```ts title="scripts/check-pack.ts"
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+const MAX_TARBALL_BYTES = 2 * 1024 * 1024
+const REQUIRED = new Set([
+  'package.json',
+  'README.md',
+  'LICENSE',
+  'dist/cli.js',
+])
+const SENSITIVE = /(?:^|\/)(?:\.env(?:\..*)?|\.byoaa-mcp\.json|.*\.(?:pem|key|jsonl)|sessions?|runs?)(?:\/|$)/i
+const FORBIDDEN_DIST = /(?:\.map$|\.test\.js$|(?:^|\/)(?:__fixtures__|fixtures?)(?:\/|$))/i
+
+type PackResult = {
+  size: number
+  files: Array<{ path: string; size: number }>
+}
+
+const { stdout } = await execFileAsync('npm', [
+  'pack',
+  '--json',
+  '--dry-run',
+  '--ignore-scripts',
+])
+const parsed = JSON.parse(stdout) as PackResult[]
+assert.equal(parsed.length, 1)
+const pack = parsed[0]
+assert.ok(pack.size <= MAX_TARBALL_BYTES, `tarball is ${pack.size} bytes`)
+
+const paths = new Set(pack.files.map((file) => file.path))
+for (const required of REQUIRED) {
+  assert.ok(paths.has(required), `missing ${required}`)
+}
+for (const file of pack.files) {
+  assert.ok(
+    file.path === 'package.json' ||
+      file.path === 'README.md' ||
+      file.path === 'LICENSE' ||
+      file.path.startsWith('dist/'),
+    `unexpected tarball file: ${file.path}`,
+  )
+  assert.doesNotMatch(file.path, SENSITIVE)
+  assert.doesNotMatch(file.path, FORBIDDEN_DIST)
+}
+
+process.stdout.write(
+  `pack ok: ${pack.files.length} files, ${pack.size} bytes\n`,
+)
+```
+
+这段脚本把三类事故挡在门外：包体积异常膨胀、缺少核心入口文件，以及任何 `.env`、`.byoaa-mcp.json`、`.jsonl` 会话快照或测试夹具混进产物。把它绑进 `pack:check` 和 `prepack` 后，每次打包都会自动过一遍安检。
+
+## 无密钥离线冒烟与断网容器验收
+
+如果安装后的测试只跑一条 `byoaa --help`，只能证明入口文件能被 Node 解析，测不到工具组装、环境读写、事件渲染和 `runAgent` 循环是否真的在编译产物里接通了；可如果把安装冒烟绑死在真实 API 上，CI 没配密钥或遇到上游网络抖动就会挂掉。
+
+折中的办法是在 CLI 内部留一个 `--offline-smoke` 入口：用两轮确定性的脚本化 `CallModel` 代替联网请求，但底下的 `createParentTools`、`createNodeEnv`、`beforeToolCall`、`truncateToolCallResult`、`createPlainRenderer` 和 `runAgent` 全部走真实生产路径。第一轮让假模型发出 `read_file` 读取工作目录下的 `input.txt`，第二轮校验 `tool_result` 里确实带回了预设的 needle 字符串，再正常收尾输出 `BYOAA_OFFLINE_SMOKE_OK`：
+
+```ts title="src/offline-smoke.ts"
+import type { Writable } from 'node:stream'
+import { runAgent } from './agent.js'
+import { createNodeEnv } from './env.js'
+import type { CallModel, ModelUsage } from './model.js'
+import { createPlainRenderer } from './renderer.js'
+import { createParentTools } from './tool-assembly.js'
+import { createSessionState } from './session.js'
+import { createSessionDraft } from './planning.js'
+import { truncateToolCallResult } from './context.js'
+
+export const NEEDLE = 'BYOAA_OFFLINE_SMOKE_NEEDLE'
+const zero = (): ModelUsage => ({
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+})
+
+export async function runOfflineSmoke(options: {
+  cwd: string
+  stdout: Writable
+  stderr: Writable
+}): Promise<void> {
+  let calls = 0
+  const callModel: CallModel = async (request) => {
+    if (++calls === 1) {
+      return {
+        content: [{ type: 'tool_use', id: 'offline-read', name: 'read_file', input: { path: 'input.txt' } }],
+        stop_reason: 'tool_use',
+        usage: zero(),
+      }
+    }
+    const last = request.messages.at(-1)
+    const result = last && Array.isArray(last.content)
+      ? last.content.find((b) => b.type === 'tool_result')
+      : undefined
+    if (!result || result.type !== 'tool_result' || result.is_error || !String(result.content).includes(NEEDLE)) {
+      throw new Error('Offline smoke did not observe the fixture needle')
+    }
+    request.onTextDelta('offline smoke complete')
+    return {
+      content: [{ type: 'text', text: 'offline smoke complete' }],
+      stop_reason: 'end_turn',
+      usage: zero(),
+    }
+  }
+  const countInputTokens = async () => 1
+  const draft = createSessionDraft(createSessionState())
+  const { all } = createParentTools({ draft, confirmPlan: async () => false, callModel, countInputTokens })
+  const renderer = createPlainRenderer({ ...options, stdoutIsTTY: false, columns: 80, verbose: false })
+  try {
+    const result = await runAgent({
+      messages: [{ role: 'user', content: 'Read input.txt and observe its needle.' }],
+      system: [{ type: 'text', text: 'Offline package smoke.' }],
+      callModel,
+      countInputTokens,
+      tools: all,
+      env: createNodeEnv({ cwd: options.cwd, processEnv: { PATH: process.env.PATH } }),
+      signal: new AbortController().signal,
+      maxTurns: 2,
+      beforeToolCall: async (context) =>
+        context.approval
+          ? { action: 'block', reason: 'Offline smoke denies side effects' }
+          : { action: 'continue' },
+      afterToolCall: truncateToolCallResult,
+      onEvent: renderer.onEvent,
+    })
+    if (result.reason !== 'done') throw new Error(`Offline smoke ended with ${result.reason}`)
+    options.stdout.write('BYOAA_OFFLINE_SMOKE_OK\n')
+  } finally {
+    renderer.close()
+  }
+}
+```
+
+有了这个入口，我们就可以在本地跑 `npm run smoke:package`（自动打包并装进系统临时目录的新全局 `--prefix` 下测试），也可以扔进一个彻底断网的干净 Node 22 容器里做最终交付校验：
+
+```dockerfile title="Dockerfile.release-smoke"
+FROM node:22-bookworm-slim
+COPY build-your-own-ai-agent-1.0.0.tgz /tmp/agent.tgz
+RUN npm install --global /tmp/agent.tgz --ignore-scripts && rm /tmp/agent.tgz \
+    && mkdir /fixture && printf 'BYOAA_OFFLINE_SMOKE_NEEDLE\n' > /fixture/input.txt
+WORKDIR /fixture
+CMD ["byoaa", "--offline-smoke"]
+```
+
+在 `code/` 目录下按顺序执行：
 
 ```bash
 npm ci
 npm run verify
 npm run pack:check
 npm pack --ignore-scripts
-```
-
-`verify` 依次跑类型检查、测试和构建。`pack:check` 读取 npm 的 dry-run 文件清单，核对路径和体积。`npm pack --ignore-scripts` 把前面已经检查过的构建结果打包。
-
-然后在干净的 Node 22 容器中安装同一个 tarball：
-
-```bash
 docker build -f Dockerfile.release-smoke -t byoaa-smoke .
 docker run --rm --network=none byoaa-smoke
 ```
 
-构建阶段安装公开的 npm 依赖。运行阶段断网，由脚本化模型请求读取容器内的测试文件，真实的 agent loop 执行 `read_file`，最后输出 `BYOAA_OFFLINE_SMOKE_OK`。这条路径同时验证安装、命令入口和工具执行。
+镜像构建阶段拉取公开的 `dependencies` 完成全局安装；运行阶段挂上 `--network=none`，在完全没有宿主机仓库文件、没有环境变量密钥的隔离目录里跑通 `byoaa --offline-smoke` 并打印 `BYOAA_OFFLINE_SMOKE_OK`。任何漏打包的相对引用或错放进 `devDependencies` 的包，都会在这一步原形毕露。
 
-## 真实模型单独验收
+## 真实模型在线验收
 
-真模型冒烟测试使用生成的样例数据，有调用费用。它检查模型、API 路径和实际工具调用；调用可能受采样、网络和限流影响。想复跑，可用 Node 24 安装外部 MCP 测试 server，再执行：
+离线冒烟锁住了打包与本地 runtime 装配，但它替代不了真实的线上协议交互。发版前还需要单独跑一轮带 API key 的端到端冒烟，确认当前 SDK、线上模型端点、流式解析、子 agent 委托和外部 stdio MCP server 连在一起能正常工作。
+
+参考实现的 `acceptance/` 子目录固定了一个官方 filesystem MCP server（该外部包要求 Node.js 24+）：
 
 ```bash
 npm ci --prefix acceptance
 npm run smoke:live
 ```
 
-这里需要配置 `ANTHROPIC_API_KEY`，测试记录保存在本地。第 22 章的对照实验展示了在强制压缩的条件下出现的失败，单次冒烟通过和任务通过率各有自己的验收范围。
+`smoke:live` 会生成带随机数据的临时工作区，设置明确的预算上限，走完真实模型调用并把证据写盘保存。要注意区分它与第 22 章对照实验的职责：单次在线冒烟回答的是“整条线上链路今天通不通”，而压缩、Todo 等机制对任务成功率与成本的真实影响，仍然要看第 22 章的多轮配对实验报告——在强制低阈值压缩的极端任务上出现失败，也是实验如实记录的一部分。当前参考实现已经可以直接通过 `npm install --global ./build-your-own-ai-agent-1.0.0.tgz` 本地全局使用；是否推向公开 npm registry 只剩一步账号发布操作。
 
-当前参考实现可从源码打包和安装。npm registry 发布是单独的步骤。
+<ChapterMilestone
+  added={[
+    { path: 'tsconfig.build.json', note: '仅编译 src/ 生产源码，排除测试与 source map' },
+    { path: 'scripts/build.mjs', note: '清空旧 dist/ 后调用 tsc 生成发布产物' },
+    { path: 'scripts/check-pack.ts', note: '干跑 npm pack，审计体积上限、必需文件与敏感路径黑名单' },
+    { path: 'src/offline-smoke.ts', note: '无密钥驱动真实 runAgent + read_file 链路的安装冒烟' },
+    { path: 'scripts/package-smoke.ts', note: '临时全局 prefix 离线安装与无 ANSI 输出校验' },
+    { path: 'Dockerfile.release-smoke', note: '干净 Node 22 镜像安装并在 --network=none 下验收' },
+  ]}
+  changed={[
+    { path: 'package.json', items: [
+      { name: 'bin / files / engines / os', note: '声明 byoaa 全局命令与打包文件白名单' },
+      { name: 'pack:check / smoke:package / smoke:live', note: '串起打包审计、离线安装冒烟与真模型验收' },
+    ]},
+    { path: 'src/cli.ts', items: [
+      { name: '#!/usr/bin/env node & --offline-smoke', note: '保留全局可执行头，接入离线冒烟入口' },
+    ]},
+  ]}
+  summary="从源码编译、tarball 审计到断网容器里的无密钥真实循环冒烟全部打通，参考 CLI 具备完整可复现的本地安装与发布交付闭环。"
+/>
+
+## 全书收束：我们造出了什么，还留着哪些边界
+
+回头看第 01 章，我们的起点只是一条几十行的裸 `fetch` 请求和一个连“我叫什么”都记不住的循环。一路走到第 23 章，代码长到了几千行，但最核心的骨架始终没有变过：依然是同一个 `messages` 数组、同一组结构化工具契约，以及同一个在 `stop_reason === 'tool_use'` 时继续推进的 `runAgent`。
+
+这二十多章真正填进去的，全是让这个简单循环在真实工程环境里站稳脚跟的护栏：
+
+- **对外部动作加约束**：`prepare → beforeToolCall → execute` 把参数校验、用户审批与实际副作用拆开，`AbortSignal` 与 POSIX 进程组清理保证了随时按下 `Ctrl+C` 不会留下后台孤儿进程。
+- **对有限窗口算细账**：`count_tokens` 与响应 `usage` 分管水位预判和费用累计，稳定前缀命中 prompt cache，超长历史在合法消息边界做有损压缩并确定性锚定原始任务与已执行事实，JSONL 快照让工作能跨进程安全恢复。
+- **在不改核心循环的前提下扩能力**：Todo 与 Plan 模式管住多步修改节奏，只读 explorer 子 agent 用独立上下文承接全库搜索并带回可复核证据，Skills 与 MCP 分别从行为文本和外部进程两个方向接入同一张工具表，最后交给非终端耦合的渲染层与确定性评测套件检验成色。
+
+同样值得坦诚交代的是，为了把核心机制控制在单人能逐行读透的体量里，有几件事这本书刻意停在了边界之外。如果你打算把这份实现继续打磨成日常重度使用的生产工具，接下来最值得往深处做的方向也很清晰：
+
+1. **真正的操作系统级沙箱**：本书的权限确认拦在交互层，子进程一旦放行仍拥有当前用户的完整权限。生产级 agent 通常还会叠上 macOS Seatbelt（`sandbox-exec`）、Linux Landlock / Bubblewrap 或容器挂载隔离，把写入范围与外网访问锁在内核层。
+2. **工作区路径收容与敏感文件读取策略**：在 `beforeToolCall` 上继续接入 `realpath` 越界检查、软链接逃逸拦截以及 `.env` / `~/.ssh` 等敏感路径的读取确认，补齐“只读不等于无泄漏风险”的最后一环。
+3. **文件检索补全与并行工作树子 agent**：增加免审批的只读文件名匹配工具（`glob` / `rg --files`），避免规划模式下找文件受阻；当需要多个具备写能力的子 agent 并行干活时，则可以结合 `git worktree` 为每个 worker 分配互不踩踏的独立工作树。
+
+拆开黑盒之后，你会发现市面上最复杂的编码 agent 也没有藏着什么不可企及的魔法——无非是把协议、状态、错误边界和评测证据一件件算清楚。现在整套底座已经在你手里了，接下来往哪个方向长，由你决定。
