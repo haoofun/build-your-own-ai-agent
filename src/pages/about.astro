@@ -12,7 +12,7 @@ const positioning = [
   {
     vs: '对标 · 成品导读',
     lead: '从空文件渐进式构建，不是逆向导读。',
-    body: '不像 learn-claude-code 或成品导读式项目那样摊开成品代码讲解。前五章从第一次 API 调用逐步写到 SDK 版工具循环，后续实现笔记按功能继续展开。',
+    body: '不像 learn-claude-code 或成品导读式项目那样摊开成品代码讲解。前五章从第一次 API 调用逐步写到 SDK 版工具循环，后续章节沿六个 Builds 继续安装控制、记忆、委托、扩展与验证能力。',
   },
   {
     vs: '对标 · 使用教程',
@@ -48,9 +48,9 @@ const siblings = [
       </p>
 
       <div class="about-cta-row">
-        <a href="/00-intro" class="btn btn-primary">开始阅读</a>
-        <a href="/outline" class="btn btn-secondary">查看课程大纲</a>
-        <a href="https://github.com/haoofun/build-your-own-ai-agent" target="_blank" rel="noopener" class="btn btn-secondary">在 GitHub 查看</a>
+        <a href="/00-intro" class="ab-btn ab-btn--primary">开始阅读</a>
+        <a href="/outline" class="ab-btn ab-btn--quiet">查看课程大纲</a>
+        <a href="https://github.com/haoofun/build-your-own-ai-agent" target="_blank" rel="noopener" class="ab-btn ab-btn--quiet">在 GitHub 查看</a>
       </div>
 
       <h2 class="about-h2">和同类的区别</h2>
@@ -72,7 +72,7 @@ const siblings = [
           <strong>star</strong> 吧。它免费、开源、没有付费墙；star 是它能被更多人看到、也方便以后回来查阅。
         </p>
         <a href="https://github.com/haoofun/build-your-own-ai-agent" target="_blank" rel="noopener" class="star-btn">
-          <i data-lucide="star"></i>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2Z" /></svg>
           在 GitHub 点个 star
         </a>
       </div>
@@ -120,33 +120,33 @@ const siblings = [
   .about-eyebrow {
     font-family: var(--font-mono);
     font-size: var(--text-sm);
-    color: var(--text-3);
+    color: var(--ab-text-muted);
     margin-bottom: 12px;
   }
   .about-title {
-    font-size: var(--text-h1);
+    font-size: var(--text-3xl);
     font-weight: 600;
     letter-spacing: -0.02em;
-    color: var(--text-1);
+    color: var(--ab-text-primary);
     line-height: 1.3;
     margin: 0 0 16px;
   }
   .about-lead {
-    font-size: var(--text-body);
+    font-size: var(--ab-text-md);
     line-height: 1.75;
-    color: var(--text-2);
+    color: var(--ab-text-secondary);
     margin: 0 0 28px;
   }
-  .about-lead strong { color: var(--text-1); font-weight: 600; }
+  .about-lead strong { color: var(--ab-text-primary); font-weight: 600; }
 
   .about-cta-row { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 56px; }
 
   .about-h2 {
-    font-size: var(--text-h2);
+    font-size: var(--text-2xl);
     font-weight: 600;
     letter-spacing: -0.015em;
     line-height: 1.4;
-    color: var(--text-1);
+    color: var(--ab-text-primary);
     margin: 0 0 16px;
   }
 
@@ -163,40 +163,40 @@ const siblings = [
   @media (max-width: 600px) { .pos-row { grid-template-columns: 1fr; gap: 8px; } }
   .pos-vs {
     font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-3);
+    font-size: var(--ab-text-xs);
+    color: var(--ab-text-muted);
     line-height: 1.5;
     padding-top: 3px;
   }
-  .pos-body { font-size: var(--text-sm); line-height: 1.7; color: var(--text-2); }
-  .pos-body strong { color: var(--text-1); font-weight: 600; }
+  .pos-body { font-size: var(--text-sm); line-height: 1.7; color: var(--ab-text-secondary); }
+  .pos-body strong { color: var(--ab-text-primary); font-weight: 600; }
 
   /* ── 许可 ──────────────────────────────────────────────────── */
   .license-rows { display: flex; flex-direction: column; gap: 10px; margin-bottom: 52px; }
   .license-row {
     display: flex; align-items: center; gap: 12px;
-    font-size: var(--text-body); color: var(--text-2);
+    font-size: var(--ab-text-md); color: var(--ab-text-secondary);
   }
-  .license-row strong { color: var(--text-1); font-weight: 600; }
+  .license-row strong { color: var(--ab-text-primary); font-weight: 600; }
   .license-badge {
     display: inline-flex; align-items: center;
-    font-family: var(--font-mono); font-size: var(--text-2xs);
-    color: var(--text-3); border: 1px solid var(--border);
+    font-family: var(--font-mono); font-size: var(--ab-text-xs);
+    color: var(--ab-text-muted); border: 1px solid var(--border);
     border-radius: var(--radius-sm); padding: 2px 8px;
     flex: none;
   }
 
   /* ── BYOX 系列 ─────────────────────────────────────────────── */
   .about-series-lead {
-    font-size: var(--text-body); line-height: 1.75;
-    color: var(--text-2); margin: 0 0 16px;
+    font-size: var(--ab-text-md); line-height: 1.75;
+    color: var(--ab-text-secondary); margin: 0 0 16px;
   }
   .about-series-lead a {
-    color: var(--text-1); text-decoration: underline;
+    color: var(--ab-text-primary); text-decoration: underline;
     text-decoration-color: var(--border); text-underline-offset: 3px;
     transition: text-decoration-color 0.15s;
   }
-  .about-series-lead a:hover { text-decoration-color: var(--text-1); }
+  .about-series-lead a:hover { text-decoration-color: var(--ab-text-primary); }
 
   .siblings-list { list-style: none; margin: 0 0 52px; padding: 0; }
   .sibling-row {
@@ -207,8 +207,8 @@ const siblings = [
     border-top: 1px solid var(--border);
   }
   .sibling-row:last-child { border-bottom: 1px solid var(--border); }
-  .sibling-title { font-size: var(--text-sm); font-weight: 600; color: var(--text-1); flex: none; min-width: 200px; }
-  .sibling-desc { font-size: var(--text-sm); color: var(--text-3); line-height: 1.5; }
+  .sibling-title { font-size: var(--text-sm); font-weight: 600; color: var(--ab-text-primary); flex: none; min-width: 200px; }
+  .sibling-desc { font-size: var(--text-sm); color: var(--ab-text-muted); line-height: 1.5; }
   @media (max-width: 520px) {
     .sibling-row { flex-direction: column; gap: 3px; }
     .sibling-title { min-width: 0; }
@@ -217,23 +217,23 @@ const siblings = [
   .about-footer-note {
     display: flex; flex-direction: column; gap: 4px;
     padding-top: 20px; border-top: 1px solid var(--border);
-    font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-3);
+    font-family: var(--font-mono); font-size: var(--ab-text-xs); color: var(--ab-text-muted);
   }
 
   /* ── star 区 ───────────────────────────────────────────────── */
   .star-block { margin-bottom: 52px; }
   .star-lead {
-    font-size: var(--text-body); line-height: 1.75;
-    color: var(--text-2); margin: 0 0 20px;
+    font-size: var(--ab-text-md); line-height: 1.75;
+    color: var(--ab-text-secondary); margin: 0 0 20px;
   }
-  .star-lead strong { color: var(--text-1); font-weight: 600; }
+  .star-lead strong { color: var(--ab-text-primary); font-weight: 600; }
   .star-btn {
     display: inline-flex; align-items: center; gap: 9px;
     padding: 10px 18px; border-radius: var(--radius-sm);
-    background: var(--text-1); color: var(--bg);
+    background: var(--ab-text-primary); color: var(--bg);
     font-size: var(--text-sm); font-weight: 600;
-    text-decoration: none; border: 1px solid var(--text-1);
-    transition: opacity var(--duration-fast) var(--ease);
+    text-decoration: none; border: 1px solid var(--ab-text-primary);
+    transition: opacity var(--ab-duration-fast) var(--ab-ease-engine);
   }
   .star-btn:hover { opacity: 0.88; }
   .star-btn :global(svg) { width: 16px; height: 16px; }

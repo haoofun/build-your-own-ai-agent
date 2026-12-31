@@ -1,0 +1,22 @@
+---
+interface Props {
+  id: string
+  symptom: string
+  cause: string
+  check: string
+  fix: string
+  stepRef?: string
+}
+const { id, symptom, cause, check, fix, stepRef } = Astro.props
+---
+
+<details class="ab-trouble" id={`trouble-${id}`}>
+  <summary>{symptom}</summary>
+  <div class="ab-trouble__body">
+    <dl>
+      <dt>可能原因</dt><dd>{cause}</dd>
+      <dt>检查</dt><dd>{check}</dd>
+      <dt>修复路径</dt><dd>{fix}{stepRef && <> · <a href={`#step-${stepRef}`}>回到对应 CodeStep</a></>}</dd>
+    </dl>
+  </div>
+</details>

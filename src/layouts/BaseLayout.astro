@@ -15,7 +15,7 @@ const {
 ---
 
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" class="no-js" data-theme="light" data-ab-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -29,26 +29,27 @@ const {
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
+    <meta name="theme-color" content="#f2f0e9" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/fonts/ibm-plex-sans-sc.css" />
-    <!-- lucide icons -->
-    <script is:inline src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
-    <!-- pre-paint theme restore -->
     <script is:inline>
       (function () {
-        var s = localStorage.getItem('byoa-theme') || localStorage.getItem('starlight-theme') || 'dark';
-        if (s === 'auto') s = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-        document.documentElement.setAttribute('data-theme', s);
+        document.documentElement.classList.remove('no-js');
+        var theme = 'light';
+        try {
+          var saved = localStorage.getItem('byoa-theme') || localStorage.getItem('starlight-theme');
+          if (saved === 'dark' || saved === 'light') theme = saved;
+          if (saved === 'auto') theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        } catch (error) {}
+        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.setAttribute('data-ab-theme', theme);
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#111315' : '#f2f0e9');
       })();
     </script>
   </head>
   <body>
     <a class="skip-to-content" href="#main-content">跳到主要内容</a>
     <slot />
-    <script is:inline>
-      document.addEventListener('DOMContentLoaded', function () {
-        if (window.lucide) lucide.createIcons();
-      });
-    </script>
   </body>
 </html>

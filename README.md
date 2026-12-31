@@ -4,7 +4,7 @@
 
 [开始阅读](https://build-your-own-ai-agent.com/00-intro) · [课程大纲](https://build-your-own-ai-agent.com/outline)
 
-第 00–05 章从一次 HTTP 请求写到 SDK 版 agent loop。第 06–23 章是实现笔记，依次介绍权限、取消、上下文管理、会话恢复、Todo、只读子 agent、Skills、MCP 和评测。
+课程采用 Pre-flight + 6 Builds：第 00–01 章打通第一次请求，第 02–23 章依次构建核心闭环、可控运行、长任务与 Session、计划与分工、开放扩展、验证与交付。全部章节使用同一课程结构。
 
 ## 运行参考实现
 
@@ -29,10 +29,11 @@ npm run dev
 
 ```bash
 npm ci
+npm run check
 npm run dev
 npm run build
 ```
 
-网站用 Astro 构建，课程正文放在 `src/content/docs/`。Cloudflare Pages 使用 `npm run build`，输出目录为 `dist/`，Node.js 版本为 22。
+网站用 Astro 7 构建，课程正文放在 `src/content/docs/`，需要 Node.js 22.23.4 或更高版本。Cloudflare Pages 使用 `npm run build`，输出目录为 `dist/`。
 
 代码采用 [MIT](LICENSE)，书稿文字采用 [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)。

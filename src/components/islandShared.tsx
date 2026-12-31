@@ -41,16 +41,16 @@ interface Dot { fill?: string; border?: string; ring?: boolean; dashed?: boolean
 
 function dotFor(ev: IslandEvent): Dot {
   switch (ev.role) {
-    case 'user': return { fill: 'var(--text-1)' }
-    case 'assistant': return ev.final ? { fill: 'var(--text-1)', ring: true } : { fill: 'var(--bg)', border: '1.5px solid var(--text-3)' }
-    case 'tool_use': return { fill: 'var(--text-3)' }
-    case 'tool_result': return { fill: 'var(--text-3)' }
-    case 'permission': return { fill: 'var(--warning)' }
+    case 'user': return { fill: 'var(--ab-text-primary)' }
+    case 'assistant': return ev.final ? { fill: 'var(--ab-text-primary)', ring: true } : { fill: 'var(--bg)', border: '1.5px solid var(--ab-text-muted)' }
+    case 'tool_use': return { fill: 'var(--ab-text-muted)' }
+    case 'tool_result': return { fill: 'var(--ab-text-muted)' }
+    case 'permission': return { fill: 'var(--ab-status-warning)' }
     case 'error': return { fill: 'var(--danger)' }
-    case 'retry': return { fill: 'var(--warning)' }
+    case 'retry': return { fill: 'var(--ab-status-warning)' }
     case 'compaction': return { dashed: true }
-    case 'subagent': return { fill: 'var(--text-1)' }
-    default: return { fill: 'var(--text-3)' }
+    case 'subagent': return { fill: 'var(--ab-text-primary)' }
+    default: return { fill: 'var(--ab-text-muted)' }
   }
 }
 
@@ -72,7 +72,10 @@ function TraceRow({ children, animate, dot, label, iteration, isLast }: {
 }) {
   const [shown, setShown] = useState(!animate)
   useEffect(() => {
-    if (!animate) return
+    if (!animate) {
+      setShown(true)
+      return
+    }
     const id = requestAnimationFrame(() => setShown(true))
     return () => cancelAnimationFrame(id)
   }, [animate])
@@ -91,7 +94,7 @@ function TraceRow({ children, animate, dot, label, iteration, isLast }: {
           position: 'relative', marginTop: '5px',
           width: dot.ring ? 11 : 9, height: dot.ring ? 11 : 9, borderRadius: '50%', boxSizing: 'border-box',
           background: dot.fill, border: dot.border || 'none',
-          ...(dot.dashed ? { background: 'var(--bg)', border: '1px dashed var(--text-3)' } : {}),
+          ...(dot.dashed ? { background: 'var(--bg)', border: '1px dashed var(--ab-text-muted)' } : {}),
         }} />
       </div>
 
@@ -99,10 +102,10 @@ function TraceRow({ children, animate, dot, label, iteration, isLast }: {
         {(label || iteration) && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '5px' }}>
             {label && (
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', letterSpacing: '0.04em', color: 'var(--text-3)', textTransform: 'uppercase' }}>{label}</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', letterSpacing: '0.04em', color: 'var(--ab-text-muted)', textTransform: 'uppercase' }}>{label}</span>
             )}
             {iteration && (
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', color: 'var(--text-3)', border: '1px solid var(--border)', borderRadius: 'var(--radius-full)', padding: '1px 8px' }}>loop · {iteration}</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', color: 'var(--ab-text-muted)', border: '1px solid var(--border)', borderRadius: 'var(--ab-radius-pill)', padding: '1px 8px' }}>loop · {iteration}</span>
             )}
           </div>
         )}
@@ -114,19 +117,20 @@ function TraceRow({ children, animate, dot, label, iteration, isLast }: {
 
 function Json({ value }: { value: unknown }) {
   const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
-  return <pre style={{ ...mono, margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--text-2)' }}>{text}</pre>
+  return <pre style={{ ...mono, margin: 0, padding: 0, border: 0, borderRadius: 0, background: 'transparent', overflow: 'visible', whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--ab-text-secondary)' }}>{text}</pre>
 }
 
 const ghostBtn: React.CSSProperties = {
-  fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', color: 'var(--text-3)',
-  background: 'none', border: 'none', cursor: 'pointer', padding: 0,
+  fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', color: 'var(--ab-text-muted)',
+  background: 'none', border: 'none', cursor: 'pointer', padding: '8px',
+  minWidth: '44px', minHeight: '44px',
 }
 function pillBtn(primary: boolean): React.CSSProperties {
   return {
-    fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', cursor: 'pointer',
-    padding: '4px 10px', borderRadius: 'var(--radius-sm)',
-    border: '1px solid ' + (primary ? 'var(--text-1)' : 'var(--border-strong)'),
-    background: primary ? 'var(--text-1)' : 'transparent', color: primary ? 'var(--bg)' : 'var(--text-2)',
+    fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', cursor: 'pointer',
+    minWidth: '44px', minHeight: '44px', padding: '8px 12px', borderRadius: 'var(--radius-sm)',
+    border: '1px solid ' + (primary ? 'var(--ab-text-primary)' : 'var(--ab-border-strong)'),
+    background: primary ? 'var(--ab-text-primary)' : 'transparent', color: primary ? 'var(--bg)' : 'var(--ab-text-secondary)',
   }
 }
 
@@ -137,24 +141,24 @@ function EventBody({ ev, interactive, onResolve, decision }: {
 
   switch (ev.role) {
     case 'user':
-      return <div style={{ fontSize: 'var(--text-sm)', lineHeight: 'var(--leading-body)', color: 'var(--text-1)', fontWeight: 500 }}>{ev.text}</div>
+      return <div style={{ fontSize: 'var(--text-sm)', lineHeight: 'var(--leading-body)', color: 'var(--ab-text-primary)', fontWeight: 500 }}>{ev.text}</div>
 
     case 'assistant':
       return (
         <div style={{
-          fontSize: 'var(--text-sm)', lineHeight: 'var(--leading-body)', color: 'var(--text-2)',
-          ...(ev.final ? { color: 'var(--text-1)', borderLeft: 'var(--border-accent-width) solid var(--text-1)', paddingLeft: '10px' } : {}),
+          fontSize: 'var(--text-sm)', lineHeight: 'var(--leading-body)', color: 'var(--ab-text-secondary)',
+          ...(ev.final ? { color: 'var(--ab-text-primary)', borderLeft: '3px solid var(--ab-text-primary)', paddingLeft: '10px' } : {}),
         }}>{ev.text}</div>
       )
 
     case 'tool_use':
       return (
         <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', background: 'var(--bg)', overflow: 'hidden' }}>
-          <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 12px', borderBottom: '1px solid var(--border)', color: 'var(--text-1)' }}>
+          <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 12px', borderBottom: '1px solid var(--border)', color: 'var(--ab-text-primary)' }}>
             <span style={{ fontWeight: 600 }}>tool_use</span>
-            <span style={{ color: 'var(--text-3)' }}>{ev.name}</span>
+            <span style={{ color: 'var(--ab-text-muted)' }}>{ev.name}</span>
             <span style={{ flex: 1 }} />
-            <button onClick={() => setRawOpen(o => !o)} style={ghostBtn}>{rawOpen ? 'hide json' : 'raw json'}</button>
+            <button type="button" onClick={() => setRawOpen(o => !o)} style={ghostBtn} aria-pressed={rawOpen} aria-label={rawOpen ? 'hide json · 隐藏完整工具调用 JSON' : 'raw json · 显示完整工具调用 JSON'}>{rawOpen ? 'hide json' : 'raw json'}</button>
           </div>
           <div style={{ padding: '10px 12px' }}>
             <Json value={rawOpen ? { name: ev.name, input: ev.input } : ev.input} />
@@ -166,26 +170,26 @@ function EventBody({ ev, interactive, onResolve, decision }: {
       const resolved = ev.decision || decision
       if (interactive && !resolved) {
         return (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', ...mono, color: 'var(--text-2)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', ...mono, color: 'var(--ab-text-secondary)' }}>
             <span>{ev.text || '允许执行吗？'} (y/N)</span>
-            <button onClick={() => onResolve('allowed')} style={pillBtn(true)}>y · 允许</button>
-            <button onClick={() => onResolve('denied')} style={pillBtn(false)}>N · 拒绝</button>
+            <button type="button" onClick={() => onResolve('allowed')} style={pillBtn(true)}>y · 允许</button>
+            <button type="button" onClick={() => onResolve('denied')} style={pillBtn(false)}>N · 拒绝</button>
           </div>
         )
       }
       const allowed = resolved === 'allowed'
       return (
-        <div style={{ ...mono, color: allowed ? 'var(--text-2)' : 'var(--danger)' }}>
-          {allowed ? '✓ 已允许' : '✗ 已拒绝'}<span style={{ color: 'var(--text-3)' }}> · {ev.text || '权限确认'}</span>
+        <div style={{ ...mono, color: allowed ? 'var(--ab-text-secondary)' : 'var(--danger)' }}>
+          {allowed ? '✓ 已允许' : '✗ 已拒绝'}<span style={{ color: 'var(--ab-text-muted)' }}> · {ev.text || '权限确认'}</span>
         </div>
       )
     }
 
     case 'tool_result':
       return (
-        <pre style={{ ...mono, margin: 0, padding: '10px 12px', background: 'var(--bg-soft)', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--text-2)' }}>
+        <pre style={{ ...mono, margin: 0, padding: '10px 12px', background: 'var(--ab-bg-subtle)', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: 'var(--ab-text-secondary)' }}>
           {typeof ev.exit === 'number' && (
-            <span style={{ color: ev.exit === 0 && !ev.isError ? 'var(--text-3)' : 'var(--danger)' }}>exit code: {ev.exit}{'\n'}</span>
+            <span style={{ color: ev.exit === 0 && !ev.isError ? 'var(--ab-text-muted)' : 'var(--danger)' }}>exit code: {ev.exit}{'\n'}</span>
           )}
           {ev.text}
         </pre>
@@ -193,27 +197,27 @@ function EventBody({ ev, interactive, onResolve, decision }: {
 
     case 'error':
       return (
-        <div style={{ ...mono, color: 'var(--danger)', border: '1px solid var(--border)', borderLeft: 'var(--border-accent-width) solid var(--danger)', borderRadius: 'var(--radius-sm)', background: 'var(--bg-soft)', padding: '8px 12px' }}>
+        <div style={{ ...mono, color: 'var(--danger)', border: '1px solid var(--border)', borderLeft: '3px solid var(--danger)', borderRadius: 'var(--radius-sm)', background: 'var(--ab-bg-subtle)', padding: '8px 12px' }}>
           {ev.code ? <span style={{ fontWeight: 600 }}>{ev.code} </span> : null}{ev.text}
         </div>
       )
 
     case 'retry':
-      return <div style={{ ...mono, color: 'var(--warning)' }}>↻ retry {ev.attempt}/{ev.max} · 指数退避 {ev.backoff}</div>
+      return <div style={{ ...mono, color: 'var(--ab-status-warning)' }}>↻ retry {ev.attempt}/{ev.max} · 指数退避 {ev.backoff}</div>
 
     case 'compaction':
       return (
-        <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--text-3)', border: '1px dashed var(--border-strong)', borderRadius: 'var(--radius-sm)', padding: '7px 12px', background: 'var(--bg-soft)' }}>
+        <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--ab-text-muted)', border: '1px dashed var(--ab-border-strong)', borderRadius: 'var(--radius-sm)', padding: '7px 12px', background: 'var(--ab-bg-subtle)' }}>
           context compacted{ev.from && ev.to ? <span> · {ev.from} → {ev.to} tokens</span> : null}
         </div>
       )
 
     case 'subagent':
       return (
-        <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', background: 'var(--bg-alt)', overflow: 'hidden' }}>
-          <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 12px', borderBottom: '1px solid var(--border)', color: 'var(--text-1)' }}>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', background: 'var(--ab-bg-surface)', overflow: 'hidden' }}>
+          <div style={{ ...mono, display: 'flex', alignItems: 'center', gap: '8px', padding: '7px 12px', borderBottom: '1px solid var(--border)', color: 'var(--ab-text-primary)' }}>
             <span style={{ fontWeight: 600 }}>sub-agent</span>
-            <span style={{ color: 'var(--text-3)' }}>{ev.task}</span>
+            <span style={{ color: 'var(--ab-text-muted)' }}>{ev.task}</span>
           </div>
           <div style={{ padding: '12px 12px 2px' }}>
             <TraceList events={ev.events || []} animate={false} interactive={false} depth={1} />
@@ -258,12 +262,12 @@ export function TraceList({ events, revealed, animate, interactive, decisions, o
 
 export function IslandHeader({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '9px 14px', borderBottom: '1px solid var(--border)', background: 'var(--bg-alt)' }}>
-      <div style={{ display: 'flex', gap: '6px' }}>
-        {[0, 1, 2].map((i) => <span key={i} style={{ width: 10, height: 10, borderRadius: '50%', background: 'var(--border-strong)' }} />)}
+    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '9px 14px', borderBottom: '1px solid var(--border)', background: 'var(--ab-bg-surface)' }}>
+      <div aria-hidden="true" style={{ display: 'flex', gap: '6px' }}>
+        {[0, 1, 2].map((i) => <span key={i} style={{ width: 10, height: 10, borderRadius: '50%', background: 'var(--ab-border-strong)' }} />)}
       </div>
-      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', color: 'var(--text-1)', fontWeight: 600, marginLeft: '4px' }}>{title}</span>
-      {subtitle && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', color: 'var(--text-3)' }}>{subtitle}</span>}
+      <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', color: 'var(--ab-text-primary)', fontWeight: 600, marginLeft: '4px' }}>{title}</span>
+      {subtitle && <span style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', color: 'var(--ab-text-muted)' }}>{subtitle}</span>}
     </div>
   )
 }

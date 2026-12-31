@@ -5,23 +5,52 @@ description: '在合法消息边界手写有损压缩，逐字锚定当前任务
 
 import AgentTrace from '../../components/AgentTrace'
 import ChapterMilestone from '../../components/ChapterMilestone'
+import MissionTicket from '../../components/MissionTicket.astro'
+import MechanismDiagram from '../../components/MechanismDiagram.astro'
+import ConceptNote from '../../components/ConceptNote.astro'
+import BoundaryNote from '../../components/BoundaryNote.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CHAPTER12_ACCEPTANCE, CHAPTER12_TROUBLESHOOTING } from '../../data/chapter12'
+
+<MissionTicket
+  chapterId="12-compaction"
+  outcome="在合法消息边界压缩旧历史，并确定性保留原始任务、当前环境、已执行事实与完整用量账"
+  prerequisites={['Chapter 07 的消息与 thinking 不变量', 'Chapter 10 的 token 水位', 'Chapter 11 的 pinned context 与缓存']}
+  buildState="MEASURE · COMPACT · VERIFY"
+/>
 
 缓存把长前缀的单价打下来了，但上下文占用的窗口体积一分没少。当第 10 章算出的输入水位逼近上限时，就得主动把早先的旧对话压成一段摘要（compaction）。这是全书第一次主动丢弃历史信息——一旦涉及有损改写，“切坏了或者压丢了关键信息怎么办”就比顺风顺水的正常路径更值得小心对待。
 
 ## 能力边界与控制流
 
-```text
-count current input
-  < contextWindow - reserveTokens → 正常发主请求
-  ≥ contextWindow - reserveTokens
-      → 枚举合法切点（不能落在含 tool_result 的消息上）
-      → 保留最近一段 ≤ keepRecentTokens 的尾部消息
-      → 发起总结请求（要求 stop_reason === 'end_turn' 且文本非空）
-      → 重组为：pinned 当前状态 + rootTask 原文 + 摘要 + 已执行工具事实 + 最近消息
-      → 重新计数：必须确实下降且回到触发线以下，否则本轮直接按失败收尾
-```
+<MechanismDiagram
+  id="chapter-12-compaction-control"
+  title="自动压缩的触发、重建与收益校验"
+  nodes={[
+    { id: 'count', label: 'count input', description: '统计当前输入水位' },
+    { id: 'threshold', label: '触发线', description: '低于 contextWindow − reserveTokens 时直接发主请求，否则进入压缩' },
+    { id: 'cut', label: '合法切点', description: '保留不超过 keepRecentTokens 的最近尾部，不切断工具配对' },
+    { id: 'summary', label: '总结请求', description: '必须为 end_turn、文本非空且没有工具调用或截断' },
+    { id: 'rebuild', label: '确定性重建', description: 'pinned + rootTask + 摘要 + 已执行工具事实 + 最近消息' },
+    { id: 'verify', label: '重新计数', description: '输入必须下降且回到触发线以下，否则本轮按失败收尾' },
+  ]}
+  edges={[
+    { from: 'count', to: 'threshold', label: '水位判断' },
+    { from: 'threshold', to: 'cut', label: '达到触发线' },
+    { from: 'cut', to: 'summary', label: '旧历史前缀' },
+    { from: 'summary', to: 'rebuild', label: '校验通过' },
+    { from: 'rebuild', to: 'verify', label: '新消息序列' },
+  ]}
+  caption="压缩不是简单截断：切点、总结响应、硬事实和最终体积都必须分别验证。"
+/>
+
+<ConceptNote title="触发余量与近期保留量是两个独立旋钮" relatedConcept="reserveTokens ≠ keepRecentTokens">
 
 控制何时压、留多少，绝对不能只设一个阈值。代码把它们拆成 `reserveTokens` 和 `keepRecentTokens` 两个有明显间隔的参数：前者决定什么时候触发压缩（给主请求输出和总结请求留够余量），后者决定压缩后尾部至少保留多少近期上下文。如果偷懒共用同一个阈值，保留下来的尾部刚贴着线，再拼上新生成的几百字摘要，总长立马又越过触发线——结果就是接下来每一轮对话都要重压一次，既拖慢响应又反过来烧钱。
+
+</ConceptNote>
 
 ### 为什么切割只发生在合法的消息边界
 
@@ -43,6 +72,8 @@ count current input
 
 ### 三类绝不交给模型“凭记忆总结”的硬事实
 
+<BoundaryNote severity="warning" title="一次成功总结不能保证下一次也保住关键事实">
+
 在前期原型实验里，我们曾拿同一份代码、同一条长任务连续跑过两次（记作 F 和 G），两次都在第 5 轮和第 8 轮触发了真实压缩：G 顺利保住了前文查到的 `MAX_RETRIES=7`、第八次断连和事故日期并完整答对；F 压缩完虽然还记得 `MAX_RETRIES=7`，却把用户最开始交代的任务目标给压丢了，最后反过来问用户“请问主要问题是什么？”。
 
 同一份代码跑两次，一次全对、一次失忆，说明**总结本质上是一次带随机性的有损采样**。凡是丢不起的硬约束，都必须由程序确定性地塞回压缩后的上下文，不能指望模型每次都恰好总结到：
@@ -50,6 +81,8 @@ count current input
 1. **当前任务原文（`rootTask`）**：CLI 调用 `runAgent` 时把用户本轮输入的原始字符串单独传进来，压缩后作为独立消息原字放回，不靠模型转述任务目标。
 2. **物化后的当前环境与项目快照（pinned context）**：第 11 章把 `CLAUDE.md` 和运行环境改成了“有变化才发差分块”。一旦压缩把早先那条初始快照压掉了，而下一轮磁盘状态又恰好没变，差分器就会保持沉默，模型从此再也看不见项目规则。因此压缩后必须由 `ContextSnapshot` 重新渲染一份完整的当前状态固定放回（后续的 Todo 和已加载 Skill 也走同一个入口）。
 3. **已经执行落定的工具记录（`CompactionDetails`）**：runtime 直接从已配对完成的 `tool_use` / `tool_result` 历史里提取出工具名、关键入参和结果摘录拼进压缩块。自由摘要依然可以概括推理脉络，但“调过哪些工具、拿到了什么硬结果”由代码兜底保真。
+
+</BoundaryNote>
 
 顺带一提，Anthropic 官方虽然提供了服务端 compaction 的 beta 接口，但支持列表尚未覆盖本书默认使用的 Claude Haiku 4.5（且其顶层 `usage` 默认不含压缩迭代开销，需额外累加 `iterations[]`）。手写一遍客户端压缩，既不绑死特定提供商的私有块结构，也能把切点、锚定和记账的底牌彻底看清。
 
@@ -995,13 +1028,27 @@ test('the real loop accepts separate context and root messages', async () => {
 })
 ```
 
-## 已验证的边界
+## 测试覆盖的边界
+
+这里列的是代码与故障注入测试要守住的边界，不是本次前端迁移重新执行得到的 observed 记录。
 
 - **粗暴截取最近 N 条切断 `tool_use` / `tool_result` 配对**：枚举切点时直接排除以 `tool_result` 开头的消息边界，并用配对单测锁死。
 - **半截或异常总结混入历史**：总结响应必须满足 `stop_reason === 'end_turn'` 且文本非空，拒绝任何工具调用或截断响应，且总结流不向终端回显。
 - **压缩抹掉早期差分消息后丢失当前环境事实**：压缩重建时直接从当前 `ContextSnapshot` 全量物化一条 pinned 上下文消息，避免下一轮因“磁盘状态未变”而漏发项目规则与环境快照。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CHAPTER12_TROUBLESHOOTING[0]} />
+<Troubleshooting {...CHAPTER12_TROUBLESHOOTING[1]} />
+<Troubleshooting {...CHAPTER12_TROUBLESHOOTING[2]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId="compaction" items={CHAPTER12_ACCEPTANCE} />
+
 下面通过一条长任务时间线回放自动压缩触发前后的循环衔接——留意水位越过阈值时插入的虚线 `compaction` 节点，以及压缩完成后模型带着保留下来的最近上下文与任务锚点继续完成测试闭环：
+
+<p><span class="ab-badge ab-badge--warning">SIMULATED · 主动触发的教学时间线</span></p>
 
 <AgentTrace
   client:visible
@@ -1024,6 +1071,12 @@ test('the real loop accepts separate context and root messages', async () => {
   ]}
 />
 
+<RecapAndNext
+  gainedCapability="runtime 能在合法消息边界压缩旧历史，校验总结与体积收益，并确定性保留 rootTask、当前 pinned 快照、已 settle 工具事实和总结用量。"
+  unresolvedBoundary="自由摘要仍然有损且带采样波动；不支持的服务端 compaction、跨请求模型随机性和更长历史的恢复需求不能靠一次成功总结消除。"
+  nextChapterId="13-session"
+  nextTitle="Chapter 13 · 会话持久化与恢复"
+>
 <ChapterMilestone
   added={[
     {
@@ -1061,3 +1114,4 @@ test('the real loop accepts separate context and root messages', async () => {
   ]}
   summary="当长对话逼近窗口阈值时，runtime 能在不破坏工具消息配对的前提下把旧历史有损压缩为摘要，并确定性保住当前环境快照、最近工具事实与原始任务原文。"
 />
+</RecapAndNext>

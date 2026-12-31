@@ -8,9 +8,15 @@ export interface Chapter {
 export interface ChapterWithPart extends Chapter {
   part: string
   partTitle: string
+  partId: PartId
+  build: number | null
 }
 
+export type PartId = 'preflight' | 'core-loop' | 'control-system' | 'memory-system' | 'delegation' | 'open-interface' | 'final-inspection' | 'appendix'
+
 export interface Part {
+  id: PartId
+  build: number | null
   part: string
   title: string
   sub?: string
@@ -22,7 +28,9 @@ export interface Part {
 // Course groups shared by the homepage, outline, and chapter navigation.
 export const PARTS: Part[] = [
   {
-    part: '序章',
+    id: 'preflight',
+    build: null,
+    part: 'Pre-flight',
     title: '看见模型边界',
     sub: '从一次调用开始',
     goal: '打通终端输入到一次 HTTP 响应的最短路径，并亲手看见“模型调用还不是 agent”。',
@@ -33,7 +41,9 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '第一部分',
+    id: 'core-loop',
+    build: 1,
+    part: 'Build 01',
     title: '核心闭环',
     sub: '从 fetch 到 SDK',
     goal: '完成模型调用工具、改变环境、读回结果并继续行动的最小 coding agent，再结束 fetch 的教学使命。',
@@ -46,19 +56,23 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '第二部分',
+    id: 'control-system',
+    build: 2,
+    part: 'Build 02',
     title: '可控运行',
     goal: '让最小 agent 在真实项目中安全、可观察地执行，并在拒绝、故障或取消后保持可用。',
     exit: '理解项目环境、过程可见、危险操作受控、工具错误可恢复、网络瞬时错误可重试、Ctrl+C 无孤儿进程。',
     chapters: [
-      { n: '06', t: '系统提示词与环境感知', m: '注入环境后答对"当前分支有什么未提交改动"', desc: 'system prompt 的分层设计；注入 cwd、git 状态、目录结构；CLAUDE.md 式的项目记忆文件。' },
+      { n: '06', t: '系统提示词与环境感知', m: '注入环境后答对“当前分支有什么未提交改动”', desc: 'system prompt 的分层设计；注入 cwd、git 状态、目录结构；CLAUDE.md 式的项目记忆文件。' },
       { n: '07', t: '事件与运行结果', m: '流式过程可见，partial 不污染 messages', desc: '最小事件集、SDK 流式 helper、RunResult，以及显示状态与已提交历史的边界。' },
       { n: '08', t: '工具管线、权限与错误', m: 'scope 与执行共享 cwd，拒绝后改用安全方案', desc: '结构化 ApprovalScope；ExecutionEnv 统一 cwd 与路径解析；拒绝和结构化工具错误编码回模型。' },
       { n: '09', t: '重试、取消与清理', m: '429 自动续上，Ctrl+C 后无孤儿进程', desc: '有限重试、Retry-After、AbortSignal 全链传播与 POSIX 进程组清理。' },
     ],
   },
   {
-    part: '第三部分',
+    id: 'memory-system',
+    build: 3,
+    part: 'Build 03',
     title: '长任务与 Session',
     goal: '管理持续膨胀的上下文和成本，让工作跨 prompt、跨进程延续。',
     exit: '能看见上下文真值与成本、截断大输出、验证 cache 命中、在合法切点上有损压缩，并用 JSONL 保存和恢复线性 Session。',
@@ -70,7 +84,9 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '第四部分',
+    id: 'delegation',
+    build: 4,
+    part: 'Build 04',
     title: '计划与分工',
     goal: '让 agent 显式规划多步任务，并把调查工作交给隔离的只读子 agent。',
     exit: 'Todo 跨 prompt 保存进度；Task Tool 复用 runAgent，以新 messages 和只读工具集返回可复查证据。',
@@ -81,7 +97,9 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '第五部分',
+    id: 'open-interface',
+    build: 5,
+    part: 'Build 05',
     title: '开放扩展',
     goal: '沿行为文本和外部工具两条轴增加能力，同时保持核心 loop 不变。',
     exit: 'Skills 按需进入 system prompt；MCP 工具经过命名、权限和错误适配后进入同一个 Tool Map。',
@@ -92,7 +110,9 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '第六部分',
+    id: 'final-inspection',
+    build: 6,
+    part: 'Build 06',
     title: '验证与交付',
     goal: '把开发者自用的 CLI 变成显示路径可靠、实验条件冻结、证据诚实且别人能安装复现的开源作品。',
     exit: '终端和管道输出、固定任务评测、npm 安装包与无密钥冒烟测试。',
@@ -104,7 +124,9 @@ export const PARTS: Part[] = [
     ],
   },
   {
-    part: '附录',
+    id: 'appendix',
+    build: null,
+    part: 'Appendix',
     title: 'API 提供商与格式',
     chapters: [
       { n: 'A', t: 'API 提供商选择', m: 'Anthropic 直连 / OpenRouter / 兼容端点', desc: 'Anthropic、OpenRouter 和 DeepSeek 的请求端点及兼容说明。' },
@@ -113,7 +135,7 @@ export const PARTS: Part[] = [
 ]
 
 export const CHAPTERS: ChapterWithPart[] = PARTS.flatMap((p) =>
-  p.chapters.map((c) => ({ ...c, part: p.part, partTitle: p.title }))
+  p.chapters.map((c) => ({ ...c, part: p.part, partTitle: p.title, partId: p.id, build: p.build }))
 )
 
 // Map from URL slug (filename without ext) to chapter number
@@ -149,14 +171,5 @@ export const N_TO_SLUG: Record<string, string> = Object.fromEntries(
   Object.entries(SLUG_TO_N).map(([slug, n]) => [n, slug])
 )
 
-export const CHAPTER_STATUSES = ['published', 'notes'] as const
-export type ChapterStatus = (typeof CHAPTER_STATUSES)[number]
-
-export function chapterStatus(n: string): ChapterStatus {
-  return n !== 'A' && Number(n) >= 6 ? 'notes' : 'published'
-}
-
-export const STATUS_META: Record<ChapterStatus, { label: string }> = {
-  published: { label: '教程' },
-  notes: { label: '实现笔记' },
-}
+export const COURSE_BUILDS = PARTS.filter((part) => part.build !== null)
+export const COURSE_CHAPTERS = CHAPTERS.filter((chapter) => chapter.n !== 'A')

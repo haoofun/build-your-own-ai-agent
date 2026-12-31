@@ -2,235 +2,104 @@
 import BaseLayout from '../layouts/BaseLayout.astro'
 import SiteHeader from '../components/SiteHeader.astro'
 import Footer from '../components/Footer.astro'
-import { PARTS, N_TO_SLUG, CHAPTER_STATUSES, chapterStatus, STATUS_META } from '../data/chapters'
+import BuildMapView from '../components/BuildMapView'
+import { COURSE_BUILDS, COURSE_CHAPTERS } from '../data/chapters'
 
+const buildChapters = COURSE_CHAPTERS.filter((chapter) => chapter.build !== null).length
 ---
 
-<BaseLayout
-  title="课程大纲 — Build Your Own AI Agent"
-  description="从一次 API 调用到完整 coding agent 的课程目录"
->
+<BaseLayout title="Build Map — Build Your Own AI Agent" description="Pre-flight 与六个 Builds：从一次 API 调用到完整 Coding Agent 的课程蓝图">
   <SiteHeader />
-
   <main class="outline-main" id="main-content">
-    <div class="outline-inner">
-      <h1 class="outline-title">从一次 API 调用，到一个几千行的编码 agent</h1>
-      <p class="outline-lead">
-        先写出模型调用和工具循环，再逐步加入权限、上下文管理、任务委托和评测。
-      </p>
-
-      <div class="outline-status">
-        <span class="status-note">第 00–05 章从空目录开始跟写，第 06–23 章提供实现笔记。</span>
-        <div class="status-legend">
-          {CHAPTER_STATUSES.map((status) => (
-            <span class="legend-item"><span class={`dot dot-${status}`}></span>{STATUS_META[status].label}</span>
-          ))}
-        </div>
-      </div>
-
-      <div class="outline-parts">
-        {PARTS.map((part) => (
-          <section class="outline-part">
-            <div class="outline-part-header">
-              <span class="outline-part-num">{part.part}</span>
-              <h2 class="outline-part-title">{part.title}</h2>
-              {part.sub && <span class="outline-part-sub">{part.sub}</span>}
-            </div>
-
-            {part.goal && (
-              <div class="outline-part-contract">
-                <p class="part-goal">{part.goal}</p>
-              </div>
-            )}
-
-            {part.chapters.map((ch) => {
-              const slug = N_TO_SLUG[ch.n]
-              const status = chapterStatus(ch.n)
-              return (
-                <a href={`/${slug}`} class="outline-chapter" data-status={status}>
-                  <span class="outline-chapter-n">{ch.n}</span>
-                  <span class="outline-chapter-body">
-                    <span class="outline-chapter-head">
-                      <span class="outline-chapter-title">{ch.t}</span>
-                      <span class="outline-chapter-status">
-                        <span class={`dot dot-${status}`}></span>
-                        {STATUS_META[status].label}
-                      </span>
-                    </span>
-                    {ch.m && (
-                      <span class="outline-chapter-milestone">
-                        <span class="outline-chapter-arrow">里程碑 →</span>
-                        {ch.m}
-                      </span>
-                    )}
-                    {ch.desc && (
-                      <span class="outline-chapter-desc">{ch.desc}</span>
-                    )}
-                  </span>
-                </a>
-              )
-            })}
-          </section>
-        ))}
-      </div>
-    </div>
+    <header class="outline-hero">
+      <p class="outline-eyebrow" lang="en">COURSE / BUILD MAP</p>
+      <h1>从一次 API 调用，<br />到一个可验证的 Coding Agent</h1>
+      <p>Pre-flight 负责打通第一次请求，六个 Builds 逐步安装核心循环、控制系统、记忆、委托、开放接口与最终验证。所有章节都使用统一课程结构，并有各自可观察的成果。</p>
+      <dl class="outline-stats">
+        <div><dt>PRE-FLIGHT</dt><dd>环境、第一次请求与会失忆的 CLI</dd></div>
+        <div><dt>{String(COURSE_BUILDS.length).padStart(2, '0')} BUILDS</dt><dd>{buildChapters} 个构建章节，能力逐层叠加</dd></div>
+        <div><dt>APPENDIX</dt><dd>API 提供商与兼容端点，独立于 Build 计数</dd></div>
+      </dl>
+    </header>
+    <BuildMapView client:load />
   </main>
-
   <Footer />
 </BaseLayout>
 
-<style>
-  .outline-main { padding: 56px 24px 96px; }
-  .outline-inner { max-width: 720px; margin: 0 auto; }
+<style is:global>
+  .outline-main { max-width: 1240px; margin: 0 auto; padding: 64px var(--container-gutter-desktop) 96px; }
+  .outline-hero { margin-bottom: 56px; }
+  .outline-eyebrow { color: var(--accent); font: var(--text-xs) var(--font-mono); letter-spacing: 0.09em; }
+  .outline-hero h1 { max-width: 22ch; margin-top: 16px; color: var(--fg); font-size: var(--text-3xl); line-height: var(--leading-display-cjk); }
+  .outline-hero > p:last-of-type { max-width: 72ch; margin-top: 20px; color: var(--fg-2); font-size: var(--text-lg); }
+  .outline-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; margin: 40px 0 0; }
+  .outline-stats div { padding-top: 12px; border-top: 2px solid var(--fg); }
+  .outline-stats dt { color: var(--fg); font: 600 var(--text-xs) var(--font-mono); }
+  .outline-stats dd { margin: 8px 0 0; color: var(--fg-2); font-size: var(--text-sm); }
+  .build-map-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+  .build-map-view__tabs { width: min(360px, 100%); grid-template-columns: 1fr 1fr; border: 1px solid var(--border); background: var(--surface); }
+  .build-map-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+  .build-map-filters .ab-btn { min-height: 44px; padding: 8px 12px; }
+  .build-map-filters .ab-btn[aria-pressed='true'] { border-color: var(--accent); background: var(--ab-accent-primary-soft); color: var(--accent); }
+  .build-map-progress { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px; border: 2px solid var(--fg); background: var(--surface); }
+  .build-map-progress > div { display: flex; flex: 1 1 auto; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; }
+  .build-map-progress strong { color: var(--fg); font: 600 var(--text-xl) var(--font-mono); }
+  .build-map-progress span { color: var(--fg-2); font-size: var(--text-sm); }
+  .build-map-progress progress { width: 100%; height: 8px; border: 0; accent-color: var(--success); }
+  .build-map-privacy { margin-top: 8px; color: var(--muted); font: var(--text-xs) var(--font-sans); line-height: 1.7; }
+  .build-map-storage-error { margin-top: 12px; padding: 10px 12px; border-left: 3px solid var(--danger); background: var(--ab-status-danger-soft); color: var(--danger); font-size: var(--text-sm); }
+  .build-map-empty { display: grid; justify-items: start; gap: 16px; margin-top: 24px; padding: 24px; border: 1px solid var(--border); background: var(--surface); }
+  .build-map-empty p { color: var(--fg-2); }
+  .build-map-fallback-title { margin: 40px 0 20px; color: var(--fg); font-size: var(--text-2xl); }
+  .build-map-blueprint, .build-map-list { margin-top: 40px; }
+  .build-map-blueprint__flow { position: relative; display: grid; gap: 32px; }
+  .build-map-part { position: relative; padding: 24px; border: 2px solid var(--fg); background: var(--surface); }
+  .build-map-blueprint__flow .build-map-part:not(:last-child)::after { content: '↓'; position: absolute; bottom: -31px; left: 24px; z-index: 1; width: 32px; height: 30px; display: grid; place-items: center; pointer-events: none; color: var(--accent); background: var(--bg); font: var(--text-xl)/30px var(--font-mono); }
+  .build-map-blueprint__flow.is-filtered .build-map-part::after { display: none; }
+  .build-map-part[data-build='aux'] { border-color: var(--border); }
+  .build-map-part__head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; }
+  .build-map-part__label { color: var(--fg); font: 600 var(--text-xs) var(--font-mono); }
+  .build-map-part__head h2 { color: var(--fg); font-size: var(--text-2xl); }
+  .build-map-part__head > span:last-child { color: var(--muted); font-size: var(--text-sm); }
+  .build-map-part__goal { max-width: 76ch; margin-top: 12px; color: var(--fg-2); }
+  .build-map-part__exit { max-width: 80ch; margin-top: 10px; color: var(--muted); font-size: var(--text-sm); }
+  .build-map-part__exit strong { margin-right: 6px; color: var(--accent); font: 500 var(--text-xs) var(--font-mono); }
+  .build-map-part__chapters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 24px 0 0; padding: 0; list-style: none; }
+  .build-map-chapter { min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--border); background: var(--bg); }
+  .build-map-chapter[data-complete='true'] { border-color: var(--success); }
+  .build-map-chapter__link { min-height: 96px; display: grid; flex: 1 1 auto; grid-template-columns: 28px minmax(0, 1fr) auto; gap: 12px; padding: 14px; color: var(--fg-2); text-decoration: none; }
+  .build-map-chapter__link:hover { background: var(--surface-warm); }
+  .build-map-chapter__number { color: var(--accent); font: var(--text-sm) var(--font-mono); }
+  .build-map-chapter__body { min-width: 0; }
+  .build-map-chapter__body strong, .build-map-chapter__body span, .build-map-chapter__body small { display: block; }
+  .build-map-chapter__body strong { color: var(--fg); font-size: var(--text-sm); line-height: 1.5; }
+  .build-map-chapter__body span { margin-top: 5px; color: var(--fg-2); font-size: var(--text-xs); line-height: 1.55; }
+  .build-map-chapter__body small { margin-top: 8px; color: var(--muted); font-size: var(--text-xs); line-height: 1.6; }
+  .build-map-chapter__arrow { color: var(--accent); font-family: var(--font-mono); }
+  .build-map-chapter__check { min-height: 44px; display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--border-soft); color: var(--muted); font-size: var(--text-xs); cursor: pointer; }
+  .build-map-chapter__check input { width: 20px; height: 20px; margin: 0; accent-color: var(--success); }
+  .build-map-chapter[data-complete='true'] .build-map-chapter__check { color: var(--success); }
+  .build-map-list { display: grid; gap: 32px; }
+  .build-map-list .build-map-part__chapters { grid-template-columns: 1fr; }
+  .build-map-list .build-map-chapter__link { min-height: 80px; }
 
-  .outline-title {
-    font-size: var(--text-h1);
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    color: var(--text-1);
-    line-height: 1.3;
-    margin: 0 0 16px;
+  @media (max-width: 900px) {
+    .build-map-toolbar { align-items: stretch; flex-direction: column; }
+    .build-map-view__tabs { width: 100%; }
+    .build-map-part__chapters { grid-template-columns: 1fr; }
   }
-  .outline-lead {
-    font-size: var(--text-body);
-    line-height: 1.75;
-    color: var(--text-2);
-    margin: 0 0 28px;
-  }
-
-  /* ── 状态与图例 ────────────────────────────────────────────── */
-  .outline-status {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-    padding-bottom: 20px;
-    margin-bottom: 28px;
-    border-bottom: 1px solid var(--border);
-  }
-  .status-note {
-    font-family: var(--font-mono);
-    font-size: var(--text-xs);
-    line-height: 1.6;
-    color: var(--text-3);
-    flex: 1;
-    min-width: 240px;
-  }
-  .status-legend { display: flex; gap: 14px; flex: none; }
-  .legend-item {
-    display: flex; align-items: center; gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--text-3);
-  }
-
-  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; display: inline-block; }
-  .dot-notes { background: var(--warning); }
-  .dot-published { background: var(--text-1); }
-
-  /* ── parts ─────────────────────────────────────────────────── */
-  .outline-parts { display: flex; flex-direction: column; gap: 40px; }
-
-  .outline-part-header {
-    display: flex;
-    align-items: baseline;
-    gap: 12px;
-    padding-bottom: 12px;
-    border-bottom: 1px solid var(--border);
-    margin-bottom: 4px;
-    flex-wrap: wrap;
-  }
-  .outline-part-num { font-family: var(--font-mono); font-size: var(--text-2xs); color: var(--text-3); }
-  .outline-part-title {
-    font-size: var(--text-h3);
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--text-1);
-    margin: 0;
-  }
-  .outline-part-sub { font-size: var(--text-sm); color: var(--text-3); }
-
-  .outline-part-contract {
-    margin: 14px 0 12px;
-    padding: 16px 18px;
-    border-left: 2px solid var(--border-strong);
-    background: var(--bg-alt);
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  }
-  .part-goal {
-    margin: 0;
-    font-size: var(--text-sm);
-    line-height: 1.7;
-    color: var(--text-1);
-  }
-  /* ── chapter row ───────────────────────────────────────────── */
-  .outline-chapter {
-    display: grid;
-    grid-template-columns: 28px 1fr;
-    gap: 16px;
-    align-items: baseline;
-    padding: 14px 8px;
-    border-radius: var(--radius-sm);
-    text-decoration: none;
-    color: inherit;
-    transition: background var(--duration-fast) var(--ease);
-  }
-  .outline-chapter:hover { background: var(--bg-soft); }
-
-  .outline-chapter-n {
-    font-family: var(--font-mono);
-    font-size: var(--text-sm);
-    color: var(--text-3);
-  }
-  .outline-chapter-body { display: flex; flex-direction: column; gap: 5px; }
-
-  .outline-chapter-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .outline-chapter-title {
-    font-size: var(--text-body);
-    font-weight: 600;
-    color: var(--text-1);
-    letter-spacing: -0.01em;
-    line-height: 1.4;
-  }
-  .outline-chapter-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex: none;
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-3);
-    transform: translateY(-1px);
-  }
-
-  .outline-chapter-milestone {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-    font-size: var(--text-sm);
-    color: var(--text-2);
-    line-height: 1.5;
-  }
-  .outline-chapter-arrow {
-    font-family: var(--font-mono);
-    font-size: var(--text-2xs);
-    color: var(--text-3);
-    flex: none;
-  }
-  .outline-chapter-desc {
-    font-size: var(--text-sm);
-    color: var(--text-3);
-    line-height: 1.6;
-  }
-
-  @media (max-width: 560px) {
-    .outline-part-contract dl > div { grid-template-columns: 1fr; gap: 2px; }
-    .outline-chapter-head { flex-direction: column; gap: 4px; }
-    .outline-chapter-status { transform: none; }
+  @media (max-width: 580px) {
+    .outline-main { padding: 48px 16px 80px; }
+    .outline-hero h1 { font-size: 2.25rem; }
+    .outline-hero > p:last-of-type { font-size: var(--text-base); }
+    .outline-stats { grid-template-columns: 1fr; gap: 16px; }
+    .build-map-filters { display: grid; grid-template-columns: repeat(3, 1fr); }
+    .build-map-filters .ab-btn { padding: 6px; font-size: var(--text-xs); }
+    .build-map-progress { align-items: flex-start; flex-direction: column; }
+    .build-map-progress > div { align-items: flex-start; flex-direction: column; gap: 2px; }
+    .build-map-part { padding: 16px; }
+    .build-map-part__head h2 { font-size: var(--text-xl); }
+    .build-map-chapter__link { grid-template-columns: 24px minmax(0, 1fr); gap: 8px; padding: 12px; }
+    .build-map-chapter__arrow { display: none; }
   }
 </style>

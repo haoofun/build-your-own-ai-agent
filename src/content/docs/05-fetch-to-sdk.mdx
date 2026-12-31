@@ -3,8 +3,16 @@ title: '05 · 从 fetch 到官方 Message SDK'
 description: '换掉手写 HTTP 层，同时把 agent loop 里写死的三处实现拆成入参'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CORE_ROLLOUT } from '../../data/rolloutCore'
 import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...CORE_ROLLOUT['05-fetch-to-sdk'].mission} />
 
 上一章结束时，我们的 agent 已经能真正改代码了。在一个陌生目录里，它会：
 
@@ -976,6 +984,15 @@ agent loop
 
 好在现在不用重写核心 loop，就能逐个补上这些缺口。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CORE_ROLLOUT['05-fetch-to-sdk'].troubleshooting[0]} />
+<Troubleshooting {...CORE_ROLLOUT['05-fetch-to-sdk'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={CORE_ROLLOUT['05-fetch-to-sdk'].mission.chapterId} items={CORE_ROLLOUT['05-fetch-to-sdk'].acceptance} />
+<RecapAndNext {...CORE_ROLLOUT['05-fetch-to-sdk'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -1033,3 +1050,4 @@ agent loop
 >
 本章删除了 `src/types.ts`：wire types（线上传输的数据类型）由 SDK 取代，`Tool` 搬进 `tools.ts`，`ProcessError` 搬进 `env.ts`。
 </ChapterMilestone>
+</RecapAndNext>

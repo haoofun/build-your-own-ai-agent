@@ -17,7 +17,7 @@ export default function StaticIsland({ events = AGENT_TRACE_DEMO, title = 'agent
   return (
     <div style={{
       border: '1px solid var(--border)', borderRadius: 'var(--radius-md)',
-      background: 'var(--bg)', boxShadow: 'var(--shadow-sm)', overflow: 'hidden',
+      background: 'var(--bg)', boxShadow: 'var(--ab-shadow-flat)', overflow: 'hidden',
       fontFamily: 'var(--font-sans)',
     }}>
       <IslandHeader title={title} subtitle={subtitle} />
@@ -25,7 +25,7 @@ export default function StaticIsland({ events = AGENT_TRACE_DEMO, title = 'agent
         <TraceList events={events} revealed={null} animate={false} interactive={false} />
       </div>
       {caption && (
-        <div style={{ padding: '10px 14px', borderTop: '1px solid var(--border)', background: 'var(--bg-alt)', fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)', color: 'var(--text-3)', lineHeight: 1.6 }}>
+        <div style={{ padding: '10px 14px', borderTop: '1px solid var(--border)', background: 'var(--ab-bg-surface)', fontFamily: 'var(--font-mono)', fontSize: 'var(--ab-text-xs)', color: 'var(--ab-text-muted)', lineHeight: 1.6 }}>
           {caption}
         </div>
       )}

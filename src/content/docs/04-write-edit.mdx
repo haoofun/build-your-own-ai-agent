@@ -3,8 +3,23 @@ title: '04 · 本地工具：写、改、搜、跑'
 description: '加入 write_file、edit_file、grep 和 bash，让 agent 能找到代码、精确修改，并用测试验证结果'
 ---
 
-import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
+import MissionTicket from '../../components/MissionTicket.astro'
+import ConceptNote from '../../components/ConceptNote.astro'
+import BoundaryNote from '../../components/BoundaryNote.astro'
+import SafetyNote from '../../components/SafetyNote.astro'
+import RunPanel from '../../components/RunPanel'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CHAPTER04_ACCEPTANCE, CHAPTER04_CART_RUN, CHAPTER04_TROUBLESHOOTING } from '../../data/chapter04'
+
+<MissionTicket
+  chapterId="04-write-edit"
+  outcome="让 agent 在隔离练习目录中定位、修改代码，并用真实测试结果决定何时停止"
+  prerequisites={['Chapter 03 的 agent loop 与 read_file', 'Node.js 子进程基础', '一个可以安全改动的练习目录']}
+  buildState="READ · WRITE · SEARCH · EXECUTE"
+/>
 
 上一章中，我们让模型可以做到读取本地文件，在真实的使用场景中，agent 不仅能读取文件，还可以新增、修改、搜索文件，执行命令。在这一章我们会把 agent 需要的四个基础动作补齐：
 
@@ -226,9 +241,13 @@ hello
 exit=0
 ```
 
+<ConceptNote title="进程结果不是一个成功 / 失败布尔值" relatedConcept="exit code + stdout + stderr">
+
 stdout 代表程序的正常输出。程序结束时还会给操作系统一个 exit code，表示自己执行得怎么样。stderr 用于输出错误、警告等信息。
 对于大多数命令或者程序来说，退出码为 0 代表执行成功，为 1 代表执行失败，但是对于我们接下来要实现的 grep 工具来说，当没有查找到期望的结果，也会返回 1，但这不代表 grep 执行失败了。
 Node 的 `exec()` 回调会把非零 exit code 放进 error。promisify 后遇到非零退出会返回 rejected Promise，并把 stdout、stderr 附在 error 上，但是问题是，TypeScript 默认不知道 error 有 stdout、stderr 这些字段，如果我们直接抛出 error，那么可能 grep 这类命令就会因为语义上的区别丢失有效的返回信息，因此我们需要补充一个类型：
+
+</ConceptNote>
 
 ```ts title="src/types.ts"
 type ProcessError = Error & {
@@ -340,9 +359,9 @@ export async function bashTool(input: unknown): Promise<string> {
 
 `timeout` 和 `maxBuffer` 先给子进程两个硬上限，避免一个永不退出或疯狂输出的命令直接拖垮当前进程。
 
-<Callout type="warning" title="这版 agent 可以执行任意 shell 命令">
+<SafetyNote severity="critical" title="这版 agent 可以执行任意 shell 命令" mitigationRef="08-permissions" mitigationLabel="Chapter 08 · 工具管线、权限与错误">
 现在没有权限确认，也没有 sandbox。只在你愿意让它读写和执行命令的练习目录中运行，不要把它指向重要仓库。
-</Callout>
+</SafetyNote>
 
 ## 把定义和实现放在一起
 
@@ -474,26 +493,11 @@ test('价格格式化保留两位小数', () => {
 you> 跑一下 practice/cart 的测试，挂了就修好。
 ```
 
-接下来它自己走了十几轮。这里只列它调了什么、拿到了什么，完整输出不贴：
+接下来它自己走了十几轮。这里只列它调了什么、拿到了什么，完整输出不贴。下面是对原章教学运行的路径摘要，不是本次前端迁移重新执行得到的实测记录：
 
-```text
-bash        npm test                → Missing script: "test"
-bash        npm run                 → 只列出了 code 自己的 dev 脚本
-bash        find . -type f ...      → 看见 src/ 和 test/
-read_file   practice/cart           → EISDIR，这是个目录
-read_file   .../package.json        → ENOENT，这个文件不存在
-bash        ls -la practice/cart/
-read_file   .../README.md           → 知道该用 node --test
-bash        node --test             → exit 1，ERR_MODULE_NOT_FOUND: src/format.js
-read_file   test/cart.test.js
-read_file   src/cart.js
-write_file  src/format.js           → 按测试的断言实现 formatPrice
-bash        node --test             → exit 1，3 个测试 2 过 1 挂，TypeError
-edit_file   src/cart.js             → 给 reduce 补上初始值 0
-bash        node --test             → exit 0，3 个全过
-```
+<RunPanel client:visible {...CHAPTER04_CART_RUN} />
 
-当然，不同的模型可能调用的顺序和数量不一样，但这已经足够证明，当前的 agent 已经具备了读写文件，使用工具直到任务完成的能力。它在一个陌生目录里从最常见的约定开始猜——先试 `npm test`，再看有哪些脚本，都扑空之后才转头去看这里究竟有什么文件。
+当然，不同的模型可能调用的顺序和数量不一样。这段回放展示了当前工具协议如何支撑读写文件并持续调用工具直到任务完成；你自己的实现是否通过，要以本机最后一次测试的真实退出码和断言为准。回放中的 agent 在一个陌生目录里从最常见的约定开始猜——先试 `npm test`，再看有哪些脚本，都扑空之后才转头去看这里究竟有什么文件。
 
 有值得注意的地方：`read_file` 读到目录、读到不存在的文件，两次都抛了异常，但上一章我们把工具异常编码成带 `is_error` 的 `tool_result` 回传，所以 loop 一次都没有停——模型看了一眼错误信息，换成 `ls -la`，继续往下走。我们没有为"工具失败了怎么办"写任何恢复逻辑，它自己绕过去了。
 `edit_file` 那次调用：模型交回来的 `old_string` 是整个 `cartTotal` 函数体，而不是 `.reduce(...)` 那一行。工具描述里要求 `old_string` 必须唯一，它就自己往外扩了上下文。这个约束没有写进任何一个代码分支，它是靠工具描述生效的。
@@ -506,15 +510,35 @@ agent 会真的改动 `practice/cart/`。想再跑一次，先复位：
 git checkout -- code/practice/cart && git clean -fd code/practice/cart
 ```
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CHAPTER04_TROUBLESHOOTING[0]} />
+<Troubleshooting {...CHAPTER04_TROUBLESHOOTING[1]} />
+<Troubleshooting {...CHAPTER04_TROUBLESHOOTING[2]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId="write-edit" items={CHAPTER04_ACCEPTANCE} />
+
 ## 最小 coding agent 的边界
+
+<BoundaryNote severity="warning" title="能修复练习项目，还不是安全可靠的通用工具" mitigationRef="08-permissions" mitigationLabel="Chapter 08 · 工具管线、权限与错误">
 
 到这里，我们的 agent 已经可以在本地环境写代码并进行测试了，但是鉴于我们前文开发过程中的体验和遇到的问题，它仍然不是一个安全可靠的工具：
 - 没有 system prompt 告诉它 cwd、Git 状态和项目约定。
 - 写文件和执行命令前不会询问。
 - agent loop 和 HTTP 细节仍然依赖我们手写的 wire types。
 
+</BoundaryNote>
+
 这些限制没有阻止它修完刚才的 bug，我们已经通过裸 fetch 摸清了 request、tool use 和 loop；继续往后加入更多响应分支，只会开始维护一份不完整的 SDK。下一章中会进行改变。
 
+<RecapAndNext
+  gainedCapability="agent 能创建或精确修改文件、搜索代码、执行命令，并把退出码与输出交回模型，在练习目录中根据测试结果持续修复。"
+  unresolvedBoundary="它仍不知道 cwd、Git 状态和项目约定，写文件与执行命令前不会询问，也没有操作系统级 sandbox；手写 wire types 还会随 API 分支增加而膨胀。"
+  nextChapterId="05-fetch-to-sdk"
+  nextTitle="Chapter 05 · 从 fetch 到官方 Message SDK"
+>
 <ChapterMilestone
   added={[
     {
@@ -555,3 +579,4 @@ git checkout -- code/practice/cart && git clean -fd code/practice/cart
   ]}
   summary="现在它能建文件、改文件、搜代码、跑命令，并且用测试的退出码判断任务完成没有——一次任务里它自己摸清了陌生目录、从两次工具报错里恢复、改完再验证，而 loop 一行都没动。但它还不知道自己在哪个项目里，写文件和执行命令前也不会问你一句。"
 />
+</RecapAndNext>

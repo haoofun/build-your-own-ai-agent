@@ -3,9 +3,17 @@ title: '22 · 对照实验与证据收口'
 description: '冻结递增消融配置与任务版本，在配对随机顺序下重复运行，并同时报告通过率区间、token、成本和跨 Part 证据'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { DELIVERY_ROLLOUT } from '../../data/rolloutDelivery'
 import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
 import Steps from '../../components/Steps.astro'
+
+
+<MissionTicket {...DELIVERY_ROLLOUT['22-experiments'].mission} />
 
 第 21 章已经能产出一份完整可追溯的单次运行记录，但“跑过一次”很有可能只是采样运气好。要把功能开关的实际取舍看清楚，我们需要一套受控的对照实验流程：先在干净代码树上冻结基准计划（baseline），再把同一批考题重复送进三份递增消融配置里：
 
@@ -1285,10 +1293,21 @@ test('plan parser rejects duplicate task ids and escaping paths', () => {
 
 ## 一次实测的结果
 
+以下保留原章报告的实测摘要，本次前端迁移没有复跑。正文未附完整运行目录、精确日期模型 ID、执行时间与 OS / Node 元数据，因此不把它转换成可独立复核的 observed RunPanel；后续结论应以实际归档为准。
+
 三项受控任务各重复两次，A、B、C 各运行六次，模型为 Haiku 4.5。A 通过 6 次，B 和 C 各通过 4 次。四次失败都发生在长上下文任务：低阈值触发压缩后，模型反复重读相同的三页文件，最后用完累计 token 预算。按运行时保存的价格估算，18 次尝试合计约 1.06 美元。
 
 这个实验刻意压低了 compaction 的触发线。样本只覆盖三项任务，结果说明了该配置下的重读和成本问题。要判断日常阈值下的影响，需要用相同任务和判分器另跑一轮。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...DELIVERY_ROLLOUT['22-experiments'].troubleshooting[0]} />
+<Troubleshooting {...DELIVERY_ROLLOUT['22-experiments'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={DELIVERY_ROLLOUT['22-experiments'].mission.chapterId} items={DELIVERY_ROLLOUT['22-experiments'].acceptance} />
+<RecapAndNext {...DELIVERY_ROLLOUT['22-experiments'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -1324,3 +1343,4 @@ test('plan parser rejects duplicate task ids and escaping paths', () => {
   ]}
   summary="功能开关的效果评估从此告别“单次跑通即宣布有效”：递增消融、配对随机顺序、分层区间统计与不可篡改的哈希账本把评测真正变成了可复核的工程实验。"
 />
+</RecapAndNext>

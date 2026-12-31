@@ -1,0 +1,35 @@
+---
+interface Node { id: string; label: string; description?: string }
+interface Edge { from: string; to: string; label: string }
+interface Props {
+  id: string
+  title: string
+  nodes: Node[]
+  edges: Edge[]
+  caption: string
+  note?: string
+}
+const { id, title, nodes, edges, caption, note } = Astro.props
+const titleId = `${id}-title`
+---
+
+<figure class="ab-mechanism" aria-labelledby={titleId}>
+  <h3 class="ab-mechanism__title" id={titleId}>{title}</h3>
+  <div class="ab-mechanism__flow" aria-hidden="true">
+    {nodes.map((node, index) => {
+      const next = nodes[index + 1]
+      const edge = next && edges.find((candidate) => candidate.from === node.id && candidate.to === next.id)
+      return (
+        <>
+          <div class="ab-mechanism__node">
+            <strong>{node.label}</strong>
+            {node.description && <span>{node.description}</span>}
+          </div>
+          {next && <span class="ab-mechanism__arrow">→<small>{edge?.label}</small></span>}
+        </>
+      )
+    })}
+  </div>
+  <figcaption class="ab-mechanism__caption">{caption}</figcaption>
+  {note && <p class="ab-mechanism__note">{note}</p>}
+</figure>

@@ -55,9 +55,9 @@ const mono = 'var(--font-mono)'
 
 const groupLabel: React.CSSProperties = {
   fontFamily: mono,
-  fontSize: 'var(--text-2xs)',
+  fontSize: 'var(--ab-text-xs)',
   letterSpacing: '0.04em',
-  color: 'var(--text-3)',
+  color: 'var(--ab-text-muted)',
   marginBottom: '0.4rem',
 }
 
@@ -68,31 +68,31 @@ const grid: React.CSSProperties = {
   padding: '0 0 0 0.9rem',
   listStyle: 'none',
   display: 'grid',
-  gridTemplateColumns: 'auto auto 1fr',
+  gridTemplateColumns: 'auto minmax(0, 1fr) minmax(0, 2fr)',
   columnGap: '0.85rem',
   fontFamily: mono,
   fontSize: '13px',
   lineHeight: 1.85,
 }
 
-const noteStyle: React.CSSProperties = { color: 'var(--text-2)' }
+const noteStyle: React.CSSProperties = { minWidth: 0, color: 'var(--ab-text-secondary)', fontFamily: 'var(--font-sans)', overflowWrap: 'anywhere' }
 
 function FileRows({ file, first }: { file: FileChange; first: boolean }) {
   const items = file.items ?? []
   const gap = first ? 0 : '0.5rem'
   return (
     <li style={{ display: 'contents' }}>
-      <span style={{ gridColumn: '1 / 3', color: 'var(--text-1)', paddingTop: gap }}>
+      <span style={{ gridColumn: '1 / 3', minWidth: 0, color: 'var(--ab-text-primary)', overflowWrap: 'anywhere', paddingTop: gap }}>
         {file.path}
       </span>
       <span style={{ ...noteStyle, paddingTop: gap }}>{file.note ?? ''}</span>
 
       {items.map((it, i) => (
         <Fragment key={it.name}>
-          <span style={{ color: 'var(--text-3)', userSelect: 'none' }}>
+          <span style={{ color: 'var(--ab-text-muted)', userSelect: 'none' }}>
             {i === items.length - 1 ? '└─' : '├─'}
           </span>
-          <span style={{ color: 'var(--text-1)' }}>{it.name}</span>
+          <span style={{ minWidth: 0, color: 'var(--ab-text-primary)', overflowWrap: 'anywhere' }}>{it.name}</span>
           <span style={noteStyle}>{it.note ?? ''}</span>
         </Fragment>
       ))}
@@ -110,16 +110,16 @@ export default function ChapterMilestone({ added, changed, summary, children }: 
     <div style={{
       margin: '1.5rem 0',
       border: '1px solid var(--border)',
-      borderLeft: '3px solid var(--text-1)',
+      borderLeft: '3px solid var(--ab-text-primary)',
       borderRadius: 'var(--radius-sm)',
-      background: 'var(--bg-soft)',
+      background: 'var(--ab-bg-subtle)',
       padding: '1rem 1.15rem',
     }}>
       <div style={{
         fontFamily: mono,
-        fontSize: 'var(--text-2xs)',
+        fontSize: 'var(--ab-text-xs)',
         letterSpacing: '0.04em',
-        color: 'var(--text-3)',
+        color: 'var(--ab-text-muted)',
         textTransform: 'uppercase',
         marginBottom: '0.85rem',
       }}>
@@ -141,7 +141,7 @@ export default function ChapterMilestone({ added, changed, summary, children }: 
         <div style={{
           fontSize: 'var(--text-sm)',
           lineHeight: 'var(--leading-body)',
-          color: 'var(--text-2)',
+          color: 'var(--ab-text-secondary)',
           marginBottom: '0.75rem',
         }}>
           {children}
@@ -152,11 +152,11 @@ export default function ChapterMilestone({ added, changed, summary, children }: 
         <div style={{
           borderTop: '1px solid var(--border)',
           paddingTop: '0.8rem',
-          fontSize: 'var(--text-body)',
+          fontSize: 'var(--ab-text-md)',
           fontWeight: 600,
           lineHeight: 1.6,
           letterSpacing: '-0.01em',
-          color: 'var(--text-1)',
+          color: 'var(--ab-text-primary)',
         }}>
           {summary}
         </div>

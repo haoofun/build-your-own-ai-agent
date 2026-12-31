@@ -1,6 +1,8 @@
-import { useState, useEffect, useRef, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import Fuse, { type FuseResult } from 'fuse.js'
 import { CHAPTERS, N_TO_SLUG } from '../data/chapters'
+import { containDialogFocus } from '../utils/dialog'
+import { lockPageScroll } from '../utils/scrollLock'
 
 interface SearchDoc {
   slug: string
@@ -16,41 +18,100 @@ interface ResultItem {
   detail: ReactNode
 }
 
+type IndexStatus = 'idle' | 'loading' | 'ready' | 'error'
+
 function buildSnippet(result: FuseResult<SearchDoc>): ReactNode {
   const { item, matches } = result
-  const textMatch = matches?.find((m) => m.key === 'text' && m.indices.length)
-  if (textMatch) {
-    const [start, end] = textMatch.indices[0]
-    const source = item.text
-    const from = Math.max(0, start - 28)
-    const to = Math.min(source.length, end + 1 + 28)
-    return (
-      <>
-        {from > 0 && '…'}
-        {source.slice(from, start)}
-        <strong style={{ fontWeight: 700, color: 'var(--text-1)' }}>{source.slice(start, end + 1)}</strong>
-        {source.slice(end + 1, to)}
-        {to < source.length && '…'}
-      </>
-    )
-  }
-  return item.description || item.text.slice(0, 80)
+  const textMatch = matches?.find((match) => match.key === 'text' && match.indices.length)
+  if (!textMatch) return item.description || item.text.slice(0, 100)
+
+  const [start, end] = textMatch.indices[0]
+  const source = item.text
+  const from = Math.max(0, start - 36)
+  const to = Math.min(source.length, end + 1 + 48)
+  return (
+    <>
+      {from > 0 && '…'}
+      {source.slice(from, start)}
+      <strong>{source.slice(start, end + 1)}</strong>
+      {source.slice(end + 1, to)}
+      {to < source.length && '…'}
+    </>
+  )
+}
+
+function SearchIcon() {
+  return (
+    <svg className="search-trigger-icon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
+    </svg>
+  )
 }
 
 export default function Search() {
   const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
+  const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
+  const [indexStatus, setIndexStatus] = useState<IndexStatus>('idle')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const dialogRef = useRef<HTMLDialogElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const openerRef = useRef<HTMLElement | null>(null)
   const fuseRef = useRef<Fuse<SearchDoc> | null>(null)
-  const [indexReady, setIndexReady] = useState(false)
+  const listRef = useRef<HTMLDivElement>(null)
 
-  // 索引懒加载：只在第一次打开搜索时拉取，不拖慢首屏。
+  const openSearch = useCallback(() => {
+    if (dialogRef.current?.open) {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+      return
+    }
+    // Do not stack a second modal over navigation or Live Lab. Besides being
+    // confusing, stacked owners would independently unlock body scrolling.
+    if (document.querySelector('dialog[open]')) return
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : triggerRef.current
+    setOpen(true)
+  }, [])
+
   useEffect(() => {
-    if (!open || fuseRef.current) return
-    fetch('/search-index.json')
-      .then((r) => r.json())
+    const handler = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        openSearch()
+      }
+    }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [openSearch])
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (open && !dialog.open) {
+      dialog.showModal()
+      requestAnimationFrame(() => inputRef.current?.focus())
+    } else if (!open && dialog.open) {
+      dialog.close()
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    return lockPageScroll()
+  }, [open])
+
+  useEffect(() => {
+    if (!open || fuseRef.current || indexStatus === 'loading') return
+    const controller = new AbortController()
+    setIndexStatus('loading')
+    fetch('/search-index.json', { signal: controller.signal })
+      .then((response) => {
+        if (!response.ok) throw new Error(`Search index returned ${response.status}`)
+        return response.json()
+      })
       .then((docs: SearchDoc[]) => {
+        if (!Array.isArray(docs)) throw new Error('Search index is not an array')
         fuseRef.current = new Fuse(docs, {
           keys: [
             { name: 'title', weight: 2 },
@@ -62,211 +123,177 @@ export default function Search() {
           threshold: 0.3,
           minMatchCharLength: 2,
         })
-        setIndexReady(true)
+        setIndexStatus('ready')
       })
-      .catch(() => {})
-  }, [open])
+      .catch((error: unknown) => {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+        setIndexStatus('error')
+      })
+    return () => controller.abort()
+  }, [open, loadAttempt])
 
-  const query = q.trim()
-
-  const items: ResultItem[] = query
-    ? fuseRef.current
-      ? fuseRef.current.search(query, { limit: 20 }).map((r) => ({
-          key: r.item.slug,
-          href: `/${r.item.slug}`,
-          title: r.item.title,
-          detail: buildSnippet(r),
+  const trimmed = query.trim()
+  const chapterItems: ResultItem[] = CHAPTERS.map((chapter) => ({
+    key: chapter.n,
+    href: `/${N_TO_SLUG[chapter.n]}`,
+    title: `${chapter.n} · ${chapter.t}`,
+    detail: chapter.m,
+  }))
+  const items: ResultItem[] = trimmed
+    ? indexStatus === 'ready' && fuseRef.current
+      ? fuseRef.current.search(trimmed, { limit: 20 }).map((result) => ({
+          key: result.item.slug,
+          href: `/${result.item.slug}`,
+          title: result.item.title,
+          detail: buildSnippet(result),
         }))
       : []
-    : CHAPTERS.map((c) => ({
-        key: c.n,
-        href: N_TO_SLUG[c.n] ? `/${N_TO_SLUG[c.n]}` : '#',
-        title: c.t,
-        detail: c.m,
-      }))
+    : chapterItems
 
-  const loading = query !== '' && !indexReady
-
+  useEffect(() => setActive(0), [query, open])
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-        e.preventDefault()
-        setOpen(true)
-      }
-    }
-    document.addEventListener('keydown', handler)
-    return () => document.removeEventListener('keydown', handler)
-  }, [])
-
+    if (active >= items.length) setActive(Math.max(0, items.length - 1))
+  }, [active, items.length])
   useEffect(() => {
-    if (open && inputRef.current) inputRef.current.focus()
-  }, [open])
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [active])
 
-  useEffect(() => {
-    setActive(0)
-  }, [q, open])
-
-  const close = () => { setOpen(false); setQ('') }
-
-  const choose = (href: string) => {
-    if (href && href !== '#') { window.location.href = href; close() }
+  const close = () => {
+    setOpen(false)
+    setQuery('')
+    setIndexStatus((status) => status === 'loading' ? 'idle' : status)
+    const dialog = dialogRef.current
+    if (dialog?.open) dialog.close()
+    const opener = openerRef.current || triggerRef.current
+    // Native dialog focus restoration can run after close(). Hand off once it
+    // has settled, unless another modal has already taken ownership.
+    requestAnimationFrame(() => {
+      if (document.querySelector('dialog[open]')) return
+      if (opener?.isConnected && !dialog?.contains(opener)) opener.focus({ preventScroll: true })
+      else triggerRef.current?.focus({ preventScroll: true })
+    })
   }
 
-  const onKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => Math.min(a + 1, items.length - 1)) }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => Math.max(a - 1, 0)) }
-    else if (e.key === 'Enter') { e.preventDefault(); if (items[active]) choose(items[active].href) }
-    else if (e.key === 'Escape') { close() }
+  const choose = (href: string) => {
+    if (!href) return
+    window.location.assign(href)
+    close()
+  }
+
+  const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      setActive((current) => items.length ? (current + 1) % items.length : 0)
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault()
+      setActive((current) => items.length ? (current - 1 + items.length) % items.length : 0)
+    } else if (event.key === 'Home' && items.length) {
+      event.preventDefault()
+      setActive(0)
+    } else if (event.key === 'End' && items.length) {
+      event.preventDefault()
+      setActive(items.length - 1)
+    } else if (event.key === 'Enter' && items[active]) {
+      event.preventDefault()
+      choose(items[active].href)
+    }
   }
 
   return (
     <>
-      <button
-        className="search-trigger"
-        onClick={() => setOpen(true)}
-        aria-label="搜索全文 (⌘K)"
-        style={{
-          display: 'inline-flex', alignItems: 'center', gap: 8,
-          padding: '5px 10px',
-          minWidth: '160px',
-          background: 'transparent',
-          border: '1px solid var(--border)',
-          borderRadius: 'var(--radius-sm)',
-          color: 'var(--text-3)',
-          fontFamily: 'var(--font-sans)',
-          fontSize: 'var(--text-sm)',
-          cursor: 'pointer',
-          transition: 'border-color 0.15s',
-        }}
-        onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--border-strong)')}
-        onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--border)')}
-      >
-        <svg className="search-trigger-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
-        </svg>
-        <span className="search-trigger-label">搜索</span>
-        <kbd className="search-trigger-kbd" style={{
-          marginLeft: 'auto',
-          fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)',
-          color: 'var(--text-3)', border: '1px solid var(--border)',
-          borderRadius: 'var(--radius-inline)', padding: '1px 5px',
-          lineHeight: 1.4,
-        }}>⌘K</kbd>
+      <button ref={triggerRef} className="search-trigger" type="button" onClick={openSearch} aria-label="搜索全文 ⌘K" title="搜索全文，快捷键 Command 或 Control K" aria-keyshortcuts="Control+K Meta+K" aria-haspopup="dialog" aria-expanded={open} aria-controls="site-search-dialog">
+        <SearchIcon />
+        <span className="search-trigger-label">搜索全文</span>
+        <kbd className="search-trigger-kbd">⌘K</kbd>
       </button>
 
-      {open && (
-        <div
-          onClick={close}
-          style={{
-            position: 'fixed', inset: 0, zIndex: 200,
-            background: 'var(--overlay)', backdropFilter: 'blur(2px)',
-            display: 'flex', alignItems: 'flex-start', justifyContent: 'center',
-            paddingTop: '12vh',
-          }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(560px, 92vw)',
-              background: 'var(--bg)',
-              border: '1px solid var(--border-strong)',
-              borderRadius: 'var(--radius-lg)',
-              boxShadow: 'var(--shadow-lg)',
-              overflow: 'hidden',
-            }}
-          >
-            {/* search input row */}
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10,
-              padding: '14px 16px',
-              borderBottom: '1px solid var(--border)',
-            }}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: 'var(--text-3)', flex: 'none' }}>
-                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.35-4.35" />
-              </svg>
-              <input
-                ref={inputRef}
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-                onKeyDown={onKey}
-                placeholder="搜索全文…"
-                style={{
-                  flex: 1, border: 'none', outline: 'none',
-                  background: 'transparent',
-                  fontFamily: 'var(--font-sans)',
-                  fontSize: 'var(--text-body)',
-                  color: 'var(--text-1)',
-                }}
-              />
-              <span style={{
-                fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)',
-                color: 'var(--text-3)', border: '1px solid var(--border)',
-                borderRadius: 'var(--radius-inline)', padding: '2px 6px',
-              }}>esc</span>
-            </div>
+      <dialog
+        ref={dialogRef}
+        id="site-search-dialog"
+        className="search-dialog"
+        tabIndex={-1}
+        aria-labelledby="search-dialog-title"
+        onKeyDown={(event) => containDialogFocus(event.currentTarget, event)}
+        onCancel={(event) => {
+          event.preventDefault()
+          close()
+        }}
+        onClose={close}
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) return
+          const rect = event.currentTarget.getBoundingClientRect()
+          if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close()
+        }}
+      >
+        <div className="search-dialog-head">
+          <h2 className="search-dialog-title" id="search-dialog-title">SEARCH / 全文搜索</h2>
+          <button className="ab-icon-btn" type="button" onClick={close} aria-label="关闭搜索">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+          </button>
+        </div>
 
-            {/* results list */}
-            <div style={{ maxHeight: '52vh', overflowY: 'auto', padding: 8 }}>
-              {loading && (
-                <div style={{
-                  padding: '28px 12px', textAlign: 'center',
-                  color: 'var(--text-3)', fontSize: 'var(--text-sm)',
-                }}>
-                  正在加载索引…
-                </div>
-              )}
-              {!loading && items.length === 0 && (
-                <div style={{
-                  padding: '28px 12px', textAlign: 'center',
-                  color: 'var(--text-3)', fontSize: 'var(--text-sm)',
-                }}>
-                  没有匹配 "{q}" 的内容
-                </div>
-              )}
-              {!loading && items.map((it, i) => (
-                <div
-                  key={it.key}
-                  onClick={() => choose(it.href)}
-                  onMouseEnter={() => setActive(i)}
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 'var(--radius-sm)',
-                    cursor: 'pointer',
-                    background: i === active ? 'var(--bg-soft)' : 'transparent',
-                  }}
-                >
-                  <span style={{
-                    display: 'block', fontSize: 'var(--text-sm)',
-                    fontWeight: 600, color: 'var(--text-1)',
-                    letterSpacing: '-0.01em',
-                  }}>{it.title}</span>
-                  {it.detail && (
-                    <span style={{
-                      display: 'block', fontSize: 'var(--text-2xs)',
-                      color: 'var(--text-3)', marginTop: 3,
-                      overflow: 'hidden', textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                    }}>{it.detail}</span>
-                  )}
-                </div>
-              ))}
-            </div>
+        <div className="search-input-row">
+          <SearchIcon />
+          <label className="sr-only" htmlFor="site-search-input">搜索章节标题、摘要与全文</label>
+          <input
+            id="site-search-input"
+            ref={inputRef}
+            className="search-input"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={onInputKeyDown}
+            placeholder="输入关键词，例如 tool_result"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="true"
+            aria-controls="search-results-list"
+            aria-activedescendant={items[active] ? `search-result-${active}` : undefined}
+            aria-describedby="search-status"
+            autoComplete="off"
+            autoFocus
+          />
+        </div>
 
-            {/* footer hints */}
-            <div style={{
-              display: 'flex', gap: 16,
-              padding: '8px 16px',
-              borderTop: '1px solid var(--border)',
-              fontFamily: 'var(--font-mono)', fontSize: 'var(--text-2xs)',
-              color: 'var(--text-3)',
-            }}>
-              <span>↑↓ 导航</span>
-              <span>↵ 打开</span>
-              <span>esc 关闭</span>
+        <div id="search-status" className="sr-only" role="status" aria-live="polite">
+          {indexStatus === 'loading' ? '正在加载全文索引' : indexStatus === 'error' ? '全文索引加载失败，可以重试或浏览章节' : trimmed ? `${items.length} 条结果` : `${items.length} 个章节`}
+        </div>
+
+        <div className="search-results" ref={listRef}>
+          {indexStatus === 'loading' && (
+            <div className="search-state" role="status">正在加载全文索引…{!trimmed && ' 你仍可以直接打开下面的章节。'}</div>
+          )}
+          {indexStatus === 'error' && (
+            <div className="search-state search-error" role="alert">
+              全文索引暂时不可用。检查网络后重试，或从 Build Map 进入章节。
+              <br />
+              <button className="ab-btn ab-btn--quiet" type="button" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>重新加载索引</button>
             </div>
+          )}
+          {trimmed && indexStatus === 'ready' && items.length === 0 && (
+            <div className="search-state" role="status">没有匹配“{trimmed}”的内容。试试更短的关键词或文件名。</div>
+          )}
+          <div id="search-results-list" role="listbox" aria-label="搜索结果" aria-busy={indexStatus === 'loading'}>
+            {items.map((item, index) => (
+              <a
+                id={`search-result-${index}`}
+                key={item.key}
+                className="search-result"
+                href={item.href}
+                role="option"
+                tabIndex={-1}
+                aria-selected={index === active}
+                onMouseEnter={() => setActive(index)}
+                onClick={close}
+              >
+                <span className="search-result-title">{item.title}</span>
+                {item.detail && <span className="search-result-detail">{item.detail}</span>}
+              </a>
+            ))}
           </div>
         </div>
-      )}
+
+        <div className="search-dialog-foot" aria-hidden="true"><span>↑↓ 循环选择</span><span>Home / End 首尾</span><span>↵ 打开</span><span>esc 关闭</span></div>
+      </dialog>
     </>
   )
 }

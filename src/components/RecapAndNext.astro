@@ -1,0 +1,19 @@
+---
+interface Props {
+  gainedCapability: string
+  unresolvedBoundary: string
+  nextChapterId: string
+  nextTitle: string
+}
+const { gainedCapability, unresolvedBoundary, nextChapterId, nextTitle } = Astro.props
+---
+
+<section class="ab-recap" aria-labelledby="chapter-recap-title">
+  <h2 class="ab-recap__head" id="chapter-recap-title">RECAP / 本章机器能力</h2>
+  <div class="ab-recap__grid">
+    <div><h3 class="ab-recap__label">GAINED / 已获得</h3><p class="ab-recap__text">{gainedCapability}</p></div>
+    <div><h3 class="ab-recap__label">UNRESOLVED / 未解决</h3><p class="ab-recap__text">{unresolvedBoundary}</p></div>
+  </div>
+  <slot />
+  <div class="ab-recap__next"><strong>NEXT →</strong> <a href={`/${nextChapterId}`}>{nextTitle}</a></div>
+</section>

@@ -4,6 +4,22 @@ description: '将本地函数声明成工具，完成 tool_use 的最小调用'
 ---
 
 import ChapterMilestone from '../../components/ChapterMilestone'
+import MissionTicket from '../../components/MissionTicket.astro'
+import MechanismDiagram from '../../components/MechanismDiagram.astro'
+import ConceptNote from '../../components/ConceptNote.astro'
+import BoundaryNote from '../../components/BoundaryNote.astro'
+import RunPanel from '../../components/RunPanel'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CHAPTER02_ACCEPTANCE, CHAPTER02_TIME_QUERY_RUN, CHAPTER02_TROUBLESHOOTING } from '../../data/chapter02'
+
+<MissionTicket
+  chapterId="02-tool-use"
+  outcome="让一个本地函数完成一次真实的 tool_use → tool_result 往返"
+  prerequisites={['Chapter 01 的裸 fetch CLI', 'Node.js 与 TypeScript 基础', '可用的 Messages API 配置']}
+  buildState="ONE TOOL · TWO MODEL CALLS"
+/>
 
 上一章最后，我们让聊天 CLI review `src/cli.ts`。它却说无法访问我们的文件系统，只能请我们手动粘贴代码。
 
@@ -13,17 +29,24 @@ import ChapterMilestone from '../../components/ChapterMilestone'
 
 这个流程是这样的：
 
-```text
-用户提出任务
-    ↓
-模型返回 tool_use
-    ↓
-程序执行本地函数
-    ↓
-程序回传 tool_result
-    ↓
-模型根据结果回答
-```
+<MechanismDiagram
+  id="chapter-02-tool-roundtrip"
+  title="一次工具调用的完整往返"
+  nodes={[
+    { id: 'task', label: '用户任务', description: '提出必须观察本地环境才能回答的问题' },
+    { id: 'request', label: 'tool_use', description: '模型生成结构化调用请求' },
+    { id: 'execute', label: '本地函数', description: '程序校验 input 并执行真实函数' },
+    { id: 'result', label: 'tool_result', description: '按 tool_use_id 回传本地结果' },
+    { id: 'answer', label: '最终回答', description: '模型根据观察到的结果作答' },
+  ]}
+  edges={[
+    { from: 'task', to: 'request', label: '第一次请求' },
+    { from: 'request', to: 'execute', label: '本地派发' },
+    { from: 'execute', to: 'result', label: '字符串结果' },
+    { from: 'result', to: 'answer', label: '第二次请求' },
+  ]}
+  caption="模型只提出调用请求；本地程序拥有函数执行权，并负责把结果送回下一次模型请求。"
+/>
 
 ## 将工具定义发给模型
 
@@ -140,7 +163,11 @@ export type ToolUseBlock = {
   input: unknown
 }
 ```
+<ConceptNote title="JSON Schema 描述意图，不执行运行时校验" relatedConcept="unknown → Record<string, unknown> → string">
+
 这里我们把 input 定义为 unknown，这代表 JSON Schema 可以告诉模型应该生成什么参数，但是 JSON Schema 不会自动生成 TypeScript 类型，程序仍然需要自己验证模型返回的参数。
+
+</ConceptNote>
 
 接下来实现工具函数。
 
@@ -531,7 +558,11 @@ async function answerOnce(userInput: string): Promise<void> {
 
 所以，模型并没有直接执行 getCurrentTime()。它只生成了一份结构化的调用请求；真正调用本地函数并把结果送回模型的是我们的程序。
 
+<BoundaryNote severity="info" title="answerOnce 只处理一次工具往返" mitigationRef="03-agent-loop" mitigationLabel="Chapter 03 · Agent Loop">
+
 不过，`answerOnce()` 目前只处理了一次这样的往返。我们已经关闭并行工具调用，所以第一次响应至多包含一个 `tool_use`；程序执行它并再次调用模型，然后函数就结束了。如果第二次响应仍然要求调用工具，程序不会继续处理。
+
+</BoundaryNote>
 
 对于查询一个时区的时间，这已经足够。但真正的编码任务通常不会只做一步。模型可能需要同时读取多个文件，看到结果后又决定读取其他文件。
 
@@ -549,22 +580,30 @@ while (true) {
 
 ## 问它上海现在几点
 
-查询一个真实时间：
+查询一个真实时间。下面保留原章的教学 transcript，用来解释一次往返中应该出现哪些消息；本次前端迁移没有重新调用模型：
 
-```text
-model: claude-haiku-4-5 (input /exit to exit)
-you> 上海现在几点？
-  · 386 in / 52 out · tool_use
-tool_use> get_current_time: {"time_zone":"Asia/Shanghai"}
-tool_result> 2026年7月1日星期三 GMT+8 13:30:30
-claude> 上海现在是 **2026年7月1日 星期三 13:30:30**（下午1点30分30秒）。
-  · 478 in / 40 out · end_turn
-```
+<RunPanel client:visible {...CHAPTER02_TIME_QUERY_RUN} />
+
+## 常见失败与恢复路径
+
+<Troubleshooting {...CHAPTER02_TROUBLESHOOTING[0]} />
+<Troubleshooting {...CHAPTER02_TROUBLESHOOTING[1]} />
+<Troubleshooting {...CHAPTER02_TROUBLESHOOTING[2]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId="tool-use" items={CHAPTER02_ACCEPTANCE} />
 
 ## 一次工具往返还不够
 
 正如前文所说，在真实的场景中，模型可能需要调用多次工具，因此只要模型还在请求工具，程序就应该继续执行、回传，再问模型下一步。下一章，我们会实现一个最小的 agent loop。
 
+<RecapAndNext
+  gainedCapability="CLI 能把本地函数声明为工具，校验模型给出的 unknown 参数，执行一次 tool_use，并用相同 tool_use_id 把结果交回模型生成最终回答。"
+  unresolvedBoundary="每个任务最多处理一轮工具调用；第二次响应若再次请求工具就会停下，对话历史也不会跨 prompt 保留。"
+  nextChapterId="03-agent-loop"
+  nextTitle="Chapter 03 · Agent Loop：循环直到完成"
+>
 <ChapterMilestone
   added={[
     {
@@ -593,3 +632,4 @@ claude> 上海现在是 **2026年7月1日 星期三 13:30:30**（下午1点30分
   ]}
   summary="现在这个 CLI 能查询指定时区的真实时间，并把本地结果交还给模型；它仍然会跨 prompt 失忆，而且每个任务最多只处理一轮工具调用。"
 />
+</RecapAndNext>

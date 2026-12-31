@@ -1,0 +1,206 @@
+/* Agent Build Lab Design System v1.1.1 — integrated token contract.
+ * Canonical authorities live in the design-system package:
+ * assets/tokens.json + token-map.json. Do not fork palette decisions here.
+ * Host font stacks and legacy aliases live in custom.css.
+ */
+:root {
+  color-scheme: light;
+  --bg: #f2f0e9;
+  --surface: #fffdf7;
+  --surface-warm: #e6e3da;
+  --fg: #111315;
+  --fg-2: #383a38;
+  --muted: #65665f;
+  --meta: #65665f;
+  --border: #b9b6ac;
+  --border-soft: #e6e3da;
+  --accent: #274cff;
+  --accent-on: #fffdf7;
+  --accent-hover: color-mix(in oklab, var(--accent), black 8%);
+  --accent-active: color-mix(in oklab, var(--accent), black 14%);
+  --success: #18794e;
+  --warn: #985310;
+  --danger: #b42318;
+  --font-display: "Arial Black", "Helvetica Neue", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: "Helvetica Neue", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: clamp(1.75rem, 3vw, 2.25rem);
+  --text-3xl: clamp(2.5rem, 5vw, 4.5rem);
+  --text-4xl: clamp(3.5rem, 9vw, 8.5rem);
+  --leading-body: 1.9;
+  --leading-tight: 1.25;
+  --tracking-display: -0.065em;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --section-y-desktop: 96px;
+  --section-y-tablet: 80px;
+  --section-y-phone: 48px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 2px;
+  --radius-pill: 2px;
+  --elev-flat: none;
+  --elev-ring: 0 0 0 1px var(--border);
+  --elev-raised: 5px 5px 0 var(--fg);
+  --focus-ring: 0 0 0 3px var(--accent-warm);
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --container-max: 1440px;
+  --container-gutter-desktop: 32px;
+  --container-gutter-tablet: 24px;
+  --container-gutter-phone: 16px;
+
+  /* Six governed brand extensions. */
+  --accent-warm: #ff6138;
+  --accent-warm-on: #111315;
+  --accent-warm-soft: #ffe1d7;
+  --leading-display: 0.96;
+  --leading-display-cjk: 1.15;
+  --tracking-display-cjk: 0;
+
+  /* Native Web contract aliases. */
+  --ab-font-display: var(--font-display);
+  --ab-font-sans: var(--font-body);
+  --ab-font-mono: var(--font-mono);
+  --ab-text-2xs: 0.625rem;
+  --ab-text-xs: var(--text-xs);
+  --ab-text-sm: var(--text-sm);
+  --ab-text-md: var(--text-base);
+  --ab-text-lg: var(--text-lg);
+  --ab-text-xl: var(--text-xl);
+  --ab-text-2xl: var(--text-2xl);
+  --ab-text-3xl: var(--text-3xl);
+  --ab-text-hero: var(--text-4xl);
+  --ab-leading-solid: 1;
+  --ab-leading-tight: var(--leading-tight);
+  --ab-leading-body: var(--leading-body);
+  --ab-tracking-display: var(--tracking-display);
+  --ab-tracking-label: 0.09em;
+  --ab-space-0: 0;
+  --ab-space-1: var(--space-1);
+  --ab-space-2: var(--space-2);
+  --ab-space-3: var(--space-3);
+  --ab-space-4: var(--space-4);
+  --ab-space-5: var(--space-5);
+  --ab-space-6: var(--space-6);
+  --ab-space-8: var(--space-8);
+  --ab-space-10: 2.5rem;
+  --ab-space-12: var(--space-12);
+  --ab-space-16: 4rem;
+  --ab-space-20: var(--section-y-tablet);
+  --ab-space-24: var(--section-y-desktop);
+  --ab-bg-canvas: var(--bg);
+  --ab-bg-surface: var(--surface);
+  --ab-bg-subtle: var(--surface-warm);
+  --ab-bg-inverse: var(--fg);
+  --ab-text-primary: var(--fg);
+  --ab-text-secondary: var(--fg-2);
+  --ab-text-muted: var(--muted);
+  --ab-text-inverse: var(--bg);
+  --ab-border-default: var(--border);
+  --ab-border-soft: var(--border-soft);
+  --ab-border-strong: var(--fg);
+  --ab-accent-primary: var(--accent);
+  --ab-accent-on: var(--accent-on);
+  --ab-accent-primary-hover: var(--accent-hover);
+  --ab-accent-primary-active: var(--accent-active);
+  --ab-accent-primary-soft: #dfe4ff;
+  --ab-accent-warm: var(--accent-warm);
+  --ab-accent-warm-on: var(--accent-warm-on);
+  --ab-accent-warm-soft: var(--accent-warm-soft);
+  --ab-status-success: var(--success);
+  --ab-status-success-soft: #d9f1e3;
+  --ab-status-danger: var(--danger);
+  --ab-status-danger-soft: #fee4e2;
+  --ab-status-warning: var(--warn);
+  --ab-status-warning-soft: #fff0cf;
+  --ab-code-bg: #15191d;
+  --ab-code-text: #e7edf2;
+  --ab-code-border: #000000;
+  --ab-code-head-border: #424b54;
+  --ab-code-action-hover: #89949e;
+  --ab-code-added: #a5f1c7;
+  --ab-code-added-bg: #14532d55;
+  --ab-code-removed: #ffc0ba;
+  --ab-code-removed-bg: #7f1d1d55;
+  --ab-border-thin: 1px;
+  --ab-border-heavy: 2px;
+  --ab-radius-none: 0;
+  --ab-radius-xs: 2px;
+  --ab-radius-pill: 2px;
+  --ab-shadow-flat: none;
+  --ab-shadow-ring: var(--elev-ring);
+  --ab-shadow-hard: var(--elev-raised);
+  --ab-focus-ring: var(--focus-ring);
+  --ab-shadow-accent: 7px 7px 0 var(--accent);
+  --ab-control-height: 2.75rem;
+  --ab-touch-target: 2.75rem;
+  --ab-header-height: 4.5rem;
+  --ab-content-max: var(--container-max);
+  --ab-container-gutter-desktop: var(--container-gutter-desktop);
+  --ab-container-gutter-tablet: var(--container-gutter-tablet);
+  --ab-container-gutter-phone: var(--container-gutter-phone);
+  --ab-reading-measure: 72ch;
+  --ab-code-measure: 88ch;
+  --ab-duration-fast: var(--motion-fast);
+  --ab-duration-normal: var(--motion-base);
+  --ab-duration-slow: 260ms;
+  --ab-ease-engine: var(--ease-standard);
+  --ab-z-header: 40;
+  --ab-z-overlay: 80;
+  --ab-z-toast: 100;
+  --ab-leading-display: var(--leading-display);
+  --ab-leading-display-cjk: var(--leading-display-cjk);
+  --ab-tracking-display-cjk: var(--tracking-display-cjk);
+  --ab-selection-fg: #111315;
+  --ab-selection-bg: #ffad97;
+  --ab-overlay-backdrop: #0009;
+}
+
+:root[data-ab-theme="dark"],
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111315;
+  --surface: #191d20;
+  --surface-warm: #252a2e;
+  --fg: #f2f0e9;
+  --fg-2: #d2d2ca;
+  --muted: #a5a69e;
+  --meta: #a5a69e;
+  --border: #4d5152;
+  --border-soft: #252a2e;
+  --accent: #a9b5ff;
+  --accent-on: #111315;
+  --success: #78d7a8;
+  --warn: #f8c471;
+  --danger: #ffaaa2;
+  --elev-raised: 5px 5px 0 #000;
+  --accent-warm: #ff9478;
+  --accent-warm-on: #111315;
+  --accent-warm-soft: #553027;
+  --ab-accent-primary-soft: #243362;
+  --ab-status-success-soft: #173d2b;
+  --ab-status-danger-soft: #511f20;
+  --ab-status-warning-soft: #49391f;
+  --ab-code-bg: #090b0d;
+  --ab-code-border: #596570;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --muted: var(--fg);
+    --border: var(--fg);
+  }
+}

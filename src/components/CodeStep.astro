@@ -1,0 +1,72 @@
+---
+interface Props {
+  id: string
+  file: string
+  anchor: string
+  title: string
+  why: string
+  sourceRef: string
+  stepIndex: number
+  stepCount: number
+}
+const { id, file, anchor, title, why, sourceRef, stepIndex, stepCount } = Astro.props
+---
+
+<section class="ab-code-step" id={`step-${id}`} data-lab-step-id={id} aria-labelledby={`step-${id}-title`}>
+  <header class="ab-code-step__head">
+    <span class="ab-code-step__number">STEP {String(stepIndex).padStart(2, '0')} / {String(stepCount).padStart(2, '0')}</span>
+    <div>
+      <h3 class="ab-code-step__title" id={`step-${id}-title`}>{title}</h3>
+      <span class="ab-code-step__file">{file} · {anchor}</span>
+    </div>
+  </header>
+  <div class="ab-code-step__body">
+    <p class="ab-code-step__why"><strong>为什么改 →</strong> {why}</p>
+    <slot />
+  </div>
+  <footer class="ab-code-step__actions">
+    <button class="ab-btn ab-btn--blue lab-step-action lab-sync-desktop" type="button" data-lab-step={id} data-lab-open="false">同步 Diff / Source / Evidence</button>
+    <button class="ab-btn ab-btn--blue lab-step-action lab-open-mobile" type="button" data-lab-step={id} data-lab-open="true">打开 Live Lab</button>
+    <a class="ab-code-step__source-link" href={`#source-${sourceRef}`}>查看本阶段完整 Source ↓</a>
+    <span class="ab-code-step__state lab-step-action" data-lab-step-state aria-live="polite">可同步到实验台</span>
+  </footer>
+</section>
+
+<script>
+  function openSourceFromHash() {
+    const hash = window.location.hash
+    if (!hash.startsWith('#source-')) return
+    const source = document.getElementById(hash.slice(1))
+    if (!(source instanceof HTMLDetailsElement)) return
+    source.open = true
+    // The browser may try the initial fragment before a closed disclosure is
+    // expanded. Re-resolve the target after opening it so both an initial deep
+    // link and a later hashchange land on the actual Source summary.
+    window.setTimeout(() => {
+      if (window.location.hash === hash) source.scrollIntoView({ block: 'start', behavior: 'instant' })
+    }, 0)
+  }
+  openSourceFromHash()
+  window.addEventListener('hashchange', openSourceFromHash)
+
+  document.addEventListener('click', (event) => {
+    const sourceLink = event.target instanceof Element
+      ? event.target.closest<HTMLAnchorElement>('a[href^="#source-"]')
+      : null
+    if (sourceLink && !sourceLink.closest('.lab-drawer')) {
+      const source = document.getElementById(sourceLink.hash.slice(1))
+      if (source instanceof HTMLDetailsElement) source.open = true
+    }
+
+    const target = event.target instanceof Element
+      ? event.target.closest<HTMLButtonElement>('button[data-lab-step]')
+      : null
+    if (!target) return
+    const stepId = target.dataset.labStep
+    if (!stepId) return
+    target.focus({ preventScroll: true })
+    window.dispatchEvent(new CustomEvent('byoa:lab-select', {
+      detail: { stepId, open: target.dataset.labOpen === 'true' },
+    }))
+  })
+</script>

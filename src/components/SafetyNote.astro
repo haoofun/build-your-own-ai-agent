@@ -1,0 +1,16 @@
+---
+import BoundaryNote from './BoundaryNote.astro'
+interface Props {
+  severity: 'info' | 'warning' | 'critical'
+  title: string
+  mitigationRef?: string
+  mitigationLabel?: string
+}
+const { severity, title, mitigationRef, mitigationLabel } = Astro.props
+---
+
+<div class="ab-safety-wrapper">
+  <BoundaryNote kind="safety" severity={severity} title={title} mitigationRef={mitigationRef} mitigationLabel={mitigationLabel}>
+    <slot />
+  </BoundaryNote>
+</div>

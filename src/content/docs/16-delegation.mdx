@@ -3,9 +3,17 @@ title: '16 · 可靠委托：证据、账本与失败语义'
 description: '让 Task 只接受带可复查证据的完整报告，把 child usage 精确上卷，并为输出、事件与取消建立边界'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { STATE_ROLLOUT } from '../../data/rolloutState'
 import AgentTrace from '../../components/AgentTrace'
 import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...STATE_ROLLOUT['16-delegation'].mission} />
 
 第 15 章证明了子 agent 的整段搜索过程可以折叠成父上下文里的一条 `tool_result`。但“能派出去”离“交回来的东西敢直接用”还差四件事：自然语言报告可能一行代码证据都没附；`max_turns` 或 `no_progress` 等非正常结束仍被当成普通文本交差；子 agent 花掉的 token 只留在诊断日志里；`/cost` 也因此没法给出真实总账。
 
@@ -971,12 +979,16 @@ test('abort after execution retains nested usage even when the post hook is skip
 })
 ```
 
-## 已验证的边界
+## 测试覆盖的边界
+
+这里列的是代码与故障注入测试要守住的边界，不是本次前端迁移重新执行得到的 observed 记录。
 
 - **前期原型中 parent 只报 2,603 token，explorer 实际消耗 26,639，漏账接近九成**。`ToolResult.usageDelta` 上卷；outer RunResult 与 Session 各只 merge 一次。
 - **explorer 把 compaction 错说在 README 与 node_modules，parent 无从复查**。success 至少要求可定位证据；父 transcript 必须出现独立的 `read_file` / `grep` 复核。
 
 下面的时间线回放了一次完整的父子委托与证据复核：子 agent 内部的多轮 `grep` / `read_file` 被折叠在独立的 `sub-agent` 容器中，父 agent 收到带 `Unverified` 前缀与 `file:line` 引用的报告后，自己调用 `read_file` 核实源码再给出最终结论：
+
+<p><span class="ab-badge ab-badge--warning">SIMULATED · 主动触发的教学时间线</span></p>
 
 <AgentTrace
   client:visible
@@ -1019,6 +1031,15 @@ test('abort after execution retains nested usage even when the post hook is skip
 
 下一部分先按需加载 Skills，再把 stdio MCP 工具接进同一张 Tool Map。两者都沿用现有的 `runAgent`。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...STATE_ROLLOUT['16-delegation'].troubleshooting[0]} />
+<Troubleshooting {...STATE_ROLLOUT['16-delegation'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={STATE_ROLLOUT['16-delegation'].mission.chapterId} items={STATE_ROLLOUT['16-delegation'].acceptance} />
+<RecapAndNext {...STATE_ROLLOUT['16-delegation'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -1048,3 +1069,4 @@ test('abort after execution retains nested usage even when the post hook is skip
   ]}
   summary="子 agent 委托从“黑盒传话”升级为可核查、可记账的受控交接：无证据不签收、有配额不失控、每一分嵌套 token 开销都精确汇入会话总账。"
 />
+</RecapAndNext>

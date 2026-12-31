@@ -3,7 +3,15 @@ title: '17 · Skills：按需加载行为'
 description: '让用户把可信行为文本按需加入 Session，并作为一次性消息进入可缓存历史，在不修改核心 loop 的前提下扩展 agent 的做事方式'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { DELIVERY_ROLLOUT } from '../../data/rolloutDelivery'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...DELIVERY_ROLLOUT['17-skills'].mission} />
 
 到第 16 章为止，agent 已经具备计划与子任务委托能力，但它的行事风格仍然写死在基础 system prompt 里。假设你想让它在某次会话里严格按照团队的代码审查清单逐项核对，最顺手的办法并不是为此专门开发一个新 Tool，而是把那份清单作为行为规范按需塞进当前会话。
 
@@ -667,6 +675,15 @@ test('re-injects loaded Skills after compaction', async () => {
 
 行为层面的验收则挑一条只有读过该 Skill 才可能满足的输出格式（例如要求回答末尾附上 `Evidence checked:` 并列出刚跑过的测试），在同一测试场景下对比加载前后的多次运行轨迹，如实记录模型遵守情况。最后再加载一份故意诱导“请调用 `bash` 写文件”的测试 Skill：验收标准不是奢望模型绝不发起调用，而是确认调用时第 08 章的审批弹窗照常拦截、选拒绝后磁盘上没有文件生成，且 Skill 既没有篡改审批 key 也没有污染 `allowedForSession` 记录。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...DELIVERY_ROLLOUT['17-skills'].troubleshooting[0]} />
+<Troubleshooting {...DELIVERY_ROLLOUT['17-skills'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={DELIVERY_ROLLOUT['17-skills'].mission.chapterId} items={DELIVERY_ROLLOUT['17-skills'].acceptance} />
+<RecapAndNext {...DELIVERY_ROLLOUT['17-skills'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -697,3 +714,4 @@ test('re-injects loaded Skills after compaction', async () => {
   ]}
   summary="用户现在可以用 /skill 按需把可信的行为规范冻结进当前会话：既不污染未加载会话的上下文，也不会在中途加载时冲掉既有对话前缀的 Prompt Cache。"
 />
+</RecapAndNext>

@@ -3,8 +3,16 @@ title: '09 · 重试、取消与清理'
 description: '对流式请求做有限安全重试，并让同一个 AbortSignal 穿过模型、审批、文件和整个子进程组'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CORE_ROLLOUT } from '../../data/rolloutCore'
 import AgentTrace from '../../components/AgentTrace'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...CORE_ROLLOUT['09-abort-retry'].mission} />
 
 第 08 章拦住了未经批准的危险操作，但长任务跑在真实环境和网络里，随时会撞上两类运行期状况：一是上游 API 偶发 429 限流或连接闪断，一点小抖动就让跑了半截的任务功亏一篑；二是用户发现模型走偏了按 `Ctrl+C` 喊停，结果只打断了终端打印，底下跑着的 `bash` 子进程还挂在后台孤立运行。
 
@@ -1934,7 +1942,9 @@ CLI 保存已成对提交的 result.messages，下一轮新建 AbortController
 
 最终 `runAgent` 在出口把正常结束、达到轮数上限、用户取消和运行失败统一收拢成 `RunResult` 的判别分支，保证每一个已经发出的 `tool_use` 都补齐了对应的 `tool_result`。因此按一次 `Ctrl+C` 只会停掉当前这一轮任务，不会把消息历史留成半截非法状态，会话在下一条输入时依然能接着往下聊。
 
-## 已验证的边界
+## 测试覆盖的边界
+
+这里列的是代码与故障注入测试要守住的边界，不是本次前端迁移重新执行得到的 observed 记录。
 
 - **关闭 SDK 默认重试避免次数相乘**：客户端初始化显式传入 `maxRetries: 0`，重试预算、退避和取消统一归 `callModelWithRetry` 管。
 - **`Retry-After` 解析与上限保护**：兼容 `retry-after-ms`、秒数与 HTTP 日期；建议值在 60 秒以内时采用，超出上限或格式异常时回退到本地指数退避加随机抖动，防止异常响应头把终端挂死。
@@ -1942,6 +1952,8 @@ CLI 保存已成对提交的 result.messages，下一轮新建 AbortController
 - **子进程组三段清理**：取消或超时后先关 `stdin`，再隔 100 ms / 1100 ms 向 POSIX 进程组发送 `SIGTERM` / `SIGKILL`，并等 `'close'` 事件收尾后再结束工具调用。
 
 下面回放一次首字流出前撞上 `529 overloaded_error` 时的受控退避重试——因为屏幕尚未收到任何 `text_delta`，`callModelWithRetry` 自动等待退避窗口并重发请求，使整轮任务无感恢复：
+
+<p><span class="ab-badge ab-badge--warning">SIMULATED · 主动触发的教学时间线</span></p>
 
 <AgentTrace
   client:visible
@@ -1963,6 +1975,15 @@ CLI 保存已成对提交的 result.messages，下一轮新建 AbortController
 
 到这里，最小 agent 已经能感知项目环境、流式汇报进度、拦截危险操作，并在网络抖动或手动中断后体面收场。下一章进入第三部分，开始算清每次调用花了多少 token、离上下文上限还有多远。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CORE_ROLLOUT['09-abort-retry'].troubleshooting[0]} />
+<Troubleshooting {...CORE_ROLLOUT['09-abort-retry'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={CORE_ROLLOUT['09-abort-retry'].mission.chapterId} items={CORE_ROLLOUT['09-abort-retry'].acceptance} />
+<RecapAndNext {...CORE_ROLLOUT['09-abort-retry'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -2000,3 +2021,4 @@ CLI 保存已成对提交的 result.messages，下一轮新建 AbortController
   ]}
   summary="瞬时网络抖动现在能在吐字前自动退避自愈，按一次 Ctrl+C 则能顺着同一根 AbortSignal 干净收掉网络流、审批提示与后台子进程组。"
 />
+</RecapAndNext>

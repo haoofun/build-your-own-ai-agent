@@ -3,7 +3,15 @@ title: '23 · 发布与诚实边界'
 description: '收敛编译产物与 tarball 文件白名单，在断网容器里跑通无密钥安装冒烟，并复盘全书系统的能力边界。'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { DELIVERY_ROLLOUT } from '../../data/rolloutDelivery'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...DELIVERY_ROLLOUT['23-release'].mission} />
 
 开发阶段我们在仓库里敲 `npm run dev`，靠 `tsx` 直接加载 TypeScript 源码，工作目录下还躺着测试夹具、评测快照和随手建的 `.env`。但当别人把你的项目当成一个命令行工具安装时，他拿到的只有一个压缩包和一条全局命令 `byoaa`。
 
@@ -249,6 +257,14 @@ npm run smoke:live
 
 `smoke:live` 会生成带随机数据的临时工作区，设置明确的预算上限，走完真实模型调用并把证据写盘保存。要注意区分它与第 22 章对照实验的职责：单次在线冒烟回答的是“整条线上链路今天通不通”，而压缩、Todo 等机制对任务成功率与成本的真实影响，仍然要看第 22 章的多轮配对实验报告——在强制低阈值压缩的极端任务上出现失败，也是实验如实记录的一部分。当前参考实现已经可以直接通过 `npm install --global ./build-your-own-ai-agent-1.0.0.tgz` 本地全局使用；是否推向公开 npm registry 只剩一步账号发布操作。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...DELIVERY_ROLLOUT['23-release'].troubleshooting[0]} />
+<Troubleshooting {...DELIVERY_ROLLOUT['23-release'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={DELIVERY_ROLLOUT['23-release'].mission.chapterId} items={DELIVERY_ROLLOUT['23-release'].acceptance} />
 <ChapterMilestone
   added={[
     { path: 'tsconfig.build.json', note: '仅编译 src/ 生产源码，排除测试与 source map' },
@@ -287,3 +303,5 @@ npm run smoke:live
 3. **文件检索补全与并行工作树子 agent**：增加免审批的只读文件名匹配工具（`glob` / `rg --files`），避免规划模式下找文件受阻；当需要多个具备写能力的子 agent 并行干活时，则可以结合 `git worktree` 为每个 worker 分配互不踩踏的独立工作树。
 
 拆开黑盒之后，你会发现市面上最复杂的编码 agent 也没有藏着什么不可企及的魔法——无非是把协议、状态、错误边界和评测证据一件件算清楚。现在整套底座已经在你手里了，接下来往哪个方向长，由你决定。
+
+<RecapAndNext {...DELIVERY_ROLLOUT['23-release'].recap} />

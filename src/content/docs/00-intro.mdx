@@ -3,6 +3,14 @@ title: '00 · 导言：把黑盒拆开'
 description: '了解这门课会造出什么，准备 Node.js 和模型 API key，从第一次请求开始。'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CORE_ROLLOUT } from '../../data/rolloutCore'
+
+<MissionTicket {...CORE_ROLLOUT['00-intro'].mission} />
+
 给终端里的编码 agent 一句指令，比如「跑一下购物车项目的测试，挂了就修好」，它会自己跑测试、定位报错文件、改掉出问题的那一行，再把测试重跑一遍确认全绿。日常用 Claude Code 或同类工具时，这一连串动作顺滑得像某种黑盒魔法；可一旦你想搞懂它为什么突然卡住、为什么长会话越聊越忘事、或者想自己动手定制一套工作流，光看使用教程就帮不上忙了。
 
 这本书用 TypeScript 从零手写一个具备完整工程骨架的本地编码 agent CLI，全程不引入 LangChain 或任何现成的 agent 框架。我们不训练大模型，模型只是一端收 JSON、一端吐 JSON 的外部服务；我们要亲手造出来的，是包裹在模型外面的那整套 **agent runtime**。
@@ -60,3 +68,14 @@ npm run verify
 关于开销：阅读正文、运行参考实现的全部离线单元测试和打包冒烟均完全免费；跟着章节实际调用模型时，全书默认选用响应快、单价低的 `claude-haiku-4-5`，正常做完全程实验通常只需要几美元额度。
 
 准备好了，就[从第 01 章开始](/01-first-api-call)发出第一条请求，或者先去翻一眼[完整课程大纲](/outline)。
+
+## 常见失败与恢复路径
+
+<Troubleshooting {...CORE_ROLLOUT['00-intro'].troubleshooting[0]} />
+<Troubleshooting {...CORE_ROLLOUT['00-intro'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={CORE_ROLLOUT['00-intro'].mission.chapterId} items={CORE_ROLLOUT['00-intro'].acceptance} />
+
+<RecapAndNext {...CORE_ROLLOUT['00-intro'].recap} />

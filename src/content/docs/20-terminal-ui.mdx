@@ -3,8 +3,16 @@ title: '20 · 终端体验：渲染层与 runtime 解耦'
 description: '让既有 onEvent 同时驱动 TTY 与纯文本输出，并把渲染降级、审批失败和命令帮助守在各自边界内'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { DELIVERY_ROLLOUT } from '../../data/rolloutDelivery'
 import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...DELIVERY_ROLLOUT['20-terminal-ui'].mission} />
 
 到第 19 章为止，agent 的核心能力已经拼齐，但 CLI 外壳依然在用最原始的打印方式消费事件：交互运行时，spinner、流式文本增量、`edit_file` diff 和工具结果挤在同一块屏幕上互相打架；一旦把标准输出重定向到日志文件，里面又会混进一堆上色和移动光标的 ANSI 转义序列。
 
@@ -1172,6 +1180,15 @@ byoaa --verbose 2>&1 | tee /tmp/byoaa-plain.log
 
 检查普通终端里的工具摘要和代码块，再确认重定向日志里没有 ANSI 转义序列。参考实现的 `renderer.test.ts` 和 `terminal.test.ts` 还覆盖了写入失败时的降级，以及审批读取失败后工具不会执行。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...DELIVERY_ROLLOUT['20-terminal-ui'].troubleshooting[0]} />
+<Troubleshooting {...DELIVERY_ROLLOUT['20-terminal-ui'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={DELIVERY_ROLLOUT['20-terminal-ui'].mission.chapterId} items={DELIVERY_ROLLOUT['20-terminal-ui'].acceptance} />
+<RecapAndNext {...DELIVERY_ROLLOUT['20-terminal-ui'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -1218,3 +1235,4 @@ byoaa --verbose 2>&1 | tee /tmp/byoaa-plain.log
   ]}
   summary="交互外壳与运行时内核彻底解耦：终端下拥有流式 Markdown、彩色 diff 与防注入清洗，接进管道时则输出逐行确定、零控制符的干净日志。"
 />
+</RecapAndNext>

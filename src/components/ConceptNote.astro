@@ -1,0 +1,13 @@
+---
+interface Props {
+  title: string
+  relatedConcept?: string
+}
+const { title, relatedConcept } = Astro.props
+---
+
+<aside class="ab-concept">
+  <h3 class="ab-concept__title">{title}</h3>
+  <div class="ab-concept__body"><slot /></div>
+  {relatedConcept && <p class="ab-concept__related">RELATED → {relatedConcept}</p>}
+</aside>

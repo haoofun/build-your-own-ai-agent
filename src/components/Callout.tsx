@@ -7,10 +7,10 @@ interface Props {
 }
 
 const colors = {
-  info:    { border: 'var(--border-strong)', text: 'var(--text-2)', titleColor: 'var(--text-1)' },
-  tip:     { border: 'var(--border-strong)', text: 'var(--text-2)', titleColor: 'var(--text-1)' },
-  warning: { border: 'var(--warning)',       text: 'var(--text-2)', titleColor: 'var(--warning)' },
-  danger:  { border: 'var(--danger)',        text: 'var(--text-2)', titleColor: 'var(--danger)'  },
+  info:    { border: 'var(--ab-border-strong)', text: 'var(--ab-text-secondary)', titleColor: 'var(--ab-text-primary)' },
+  tip:     { border: 'var(--ab-border-strong)', text: 'var(--ab-text-secondary)', titleColor: 'var(--ab-text-primary)' },
+  warning: { border: 'var(--ab-status-warning)',       text: 'var(--ab-text-secondary)', titleColor: 'var(--ab-status-warning)' },
+  danger:  { border: 'var(--danger)',        text: 'var(--ab-text-secondary)', titleColor: 'var(--danger)'  },
 }
 
 export default function Callout({ type = 'info', title, children }: Props) {
@@ -21,9 +21,9 @@ export default function Callout({ type = 'info', title, children }: Props) {
       border: `1px solid ${c.border}`,
       borderLeftWidth: '3px',
       borderRadius: 'var(--radius-sm)',
-      background: 'var(--bg-soft)',
+      background: 'var(--ab-bg-subtle)',
       padding: '0.75rem 1rem',
-      fontSize: 'var(--text-body)',
+      fontSize: 'var(--ab-text-md)',
       color: c.text,
     }}>
       {title && (

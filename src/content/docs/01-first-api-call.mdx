@@ -3,9 +3,17 @@ title: '01 · 从 API 调用到聊天 CLI'
 description: '发出一次 Messages API 调用，了解请求和响应的基本结构，再加上一个无状态的终端问答壳'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CORE_ROLLOUT } from '../../data/rolloutCore'
 import Callout from '../../components/Callout'
 import ChapterMilestone from '../../components/ChapterMilestone'
 import Steps from '../../components/Steps.astro'
+
+
+<MissionTicket {...CORE_ROLLOUT['01-first-api-call'].mission} />
 
 打开 Claude 或 ChatGPT，输入一句话，几秒后回答浮现，看起来像是在和一个持续存在的人聊天。
 
@@ -605,6 +613,15 @@ console.log(...)
 程序打印文字
 ```
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CORE_ROLLOUT['01-first-api-call'].troubleshooting[0]} />
+<Troubleshooting {...CORE_ROLLOUT['01-first-api-call'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={CORE_ROLLOUT['01-first-api-call'].mission.chapterId} items={CORE_ROLLOUT['01-first-api-call'].acceptance} />
+<RecapAndNext {...CORE_ROLLOUT['01-first-api-call'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -620,3 +637,4 @@ console.log(...)
   ]}
   summary="现在这个 CLI 能在终端里连续问答，每一轮都看得到 token 消耗和 stop_reason，还不能记住上一轮对话、读取本地文件。"
 />
+</RecapAndNext>

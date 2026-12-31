@@ -1,0 +1,20 @@
+---
+import { Code } from 'astro:components'
+import type { CodeLanguage } from 'astro'
+interface Props {
+  id: string
+  path: string
+  language: CodeLanguage
+  content: string
+  stage: string
+}
+const { id, path, language, content, stage } = Astro.props
+---
+
+<details class="ab-source" id={`source-${id}`}>
+  <summary><span>SOURCE / {path}</span><small>{stage}</small></summary>
+  <div class="ab-source__body prose">
+    <p class="ab-source__stage">阶段源码 · {stage}。它只代表本章当前教学阶段，不是仓库最终参考实现。</p>
+    <Code code={content} lang={language} theme="dark-plus" />
+  </div>
+</details>

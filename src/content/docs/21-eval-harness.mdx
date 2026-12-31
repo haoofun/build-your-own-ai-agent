@@ -5,6 +5,22 @@ description: '用独立临时副本、显式权限策略和三类确定性 oracl
 
 import ChapterMilestone from '../../components/ChapterMilestone'
 import Steps from '../../components/Steps.astro'
+import MissionTicket from '../../components/MissionTicket.astro'
+import MechanismDiagram from '../../components/MechanismDiagram.astro'
+import ConceptNote from '../../components/ConceptNote.astro'
+import SafetyNote from '../../components/SafetyNote.astro'
+import RunPanel from '../../components/RunPanel'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CHAPTER21_ACCEPTANCE, CHAPTER21_SMOKE_RUN, CHAPTER21_TEST_RUN, CHAPTER21_TROUBLESHOOTING, CHAPTER21_TYPECHECK_RUN } from '../../data/chapter21'
+
+<MissionTicket
+  chapterId="21-eval-harness"
+  outcome="在独立临时副本中运行固定任务，用确定性 oracle 判分，并保存可逐项复核的不可覆写 attempt 档案"
+  prerequisites={['Chapter 08 的权限管线', 'Chapter 15 的运行结局与 no_progress', 'Chapter 20 的结构化事件与账单']}
+  buildState="FIXTURE · RUN · ORACLE · ARCHIVE"
+/>
 
 第 20 章让同一次运行在交互终端和日志管道里都能看得清清楚楚。但录屏演示和干净日志只能证明“程序跑通了”，证明不了“改动真的让 agent 变强了”。
 
@@ -12,35 +28,48 @@ import Steps from '../../components/Steps.astro'
 
 ## 能力边界与控制流
 
-```text
-task manifest + eval config
-  → 校验 manifest / version / fixture 范围，计算 hash
-  → mkdtemp() 创建本 attempt 独立目录
-  → cp(fixture, workspace)，不修改、不 reset 共享目录
-  → buildSystemPrompt()（只有基础行为，attempt 之间逐字节相同）
-  → readContextSnapshot(cwd = workspace)（首轮作为完整 context 消息）
-  → runAgent({
-      callModel: 精确 model + maxTokens，
-      beforeToolCall: 显式 approval policy + 全量记录，
-      afterToolCall: 与 CLI 相同的结果治理，
-      timeout signal, maxTurns, compaction/todo flags
-    })
-  → 三类 oracle：exit code / file state / structured transcript
-  → attempt.json + transcript.json + oracle.json
-  → 删除本 attempt 临时副本
-```
+<MechanismDiagram
+  id="chapter-21-attempt-pipeline"
+  title="一次可复核 attempt 的执行链"
+  nodes={[
+    { id: 'manifest', label: 'manifest + config', description: '固定任务、模型、预算与功能开关' },
+    { id: 'validate', label: '校验 + hash', description: '验证版本与 fixture 范围，冻结配置和内容身份' },
+    { id: 'copy', label: '独立副本', description: 'mkdtemp + cp；不修改或 reset 共享 fixture' },
+    { id: 'request', label: '冻结请求', description: '稳定 system、完整 context、精确 model 与 maxTokens' },
+    { id: 'agent', label: 'runAgent', description: '显式权限策略、CLI 同级结果治理、timeout、maxTurns 与功能开关' },
+    { id: 'oracle', label: '确定性 oracle', description: 'exit code、file state、structured transcript' },
+    { id: 'archive', label: '不可覆写归档', description: 'attempt.json + transcript.json + oracle.json，随后删除临时副本' },
+  ]}
+  edges={[
+    { from: 'manifest', to: 'validate', label: '启动前校验' },
+    { from: 'validate', to: 'copy', label: '合法任务' },
+    { from: 'copy', to: 'request', label: '干净 workspace' },
+    { from: 'request', to: 'agent', label: '直接驱动' },
+    { from: 'agent', to: 'oracle', label: '结构化结局' },
+    { from: 'oracle', to: 'archive', label: '证据落盘' },
+  ]}
+  caption="量尺先保证初始条件、执行事实和判分规则可追溯；pass 或 fail 是运行结果，不是预设横幅。"
+/>
+
+<SafetyNote severity="critical" title="独立临时副本不是进程级 sandbox">
 
 每次在 `mkdtemp()` 临时副本里重跑，保障的是**每次尝试的初始文件状态完全一致**，而不是进程级安全隔离——`bash` 依然以当前系统用户身份执行。因此评测集只运行仓库内人工审查过的受控夹具（fixture），同时把传给工具子进程的环境变量收紧为白名单，并将 `HOME` 与 npm 缓存目录指向当次临时目录内部，避免污染宿主环境。
+
+</SafetyNote>
 
 权限管线同样不走捷径：配置文件必须显式声明 `allow_all_recorded` 或 `deny_all`（漏配则在创建归档目录前直接拒绝启动）；选择 `allow_all_recorded` 时，每次工具调用照常走完 `prepare → beforeToolCall → execute → afterToolCall` 全流程，每一次自动放行都如实记入 transcript，输出截断规则也与线上 CLI 保持一致。
 
 ### 冻结采样参数，但别承诺逐字复现
+
+<ConceptNote title="冻结输入条件，不等于冻结模型输出" relatedConcept="recorded sampling + repeated attempts + deterministic oracle">
 
 在前面的交互章节里，`model.ts` 只传了 `max_tokens`，`temperature` 一直沿用服务端默认值。做评测时不能这么省事：服务端默认参数一旦调整，历史基准就没法横向比较，而且日志里不落盘这个字段，事后也无从稽核。因此 `EvalConfig` 会显式声明采样参数，并连同精确到日期的模型 ID 一并写入每个 attempt 的元数据（线上 CLI 评估同一能力时也应保持一致，以免测出来的其实是一个采样更保守的变体）。
 
 这里有一个新老模型交替时常见的兼容性细节：部分较新的模型（或开启了扩展思考的模型）不再接受非默认的 `temperature` / `top_p` / `top_k`，强行传参会直接收到 HTTP 400。遇到这类模型时，应当把“该模型固定使用服务端采样、不传采样参数”这一事实显式记入 metadata，而不是留个含糊的空值。
 
 更重要的是，哪怕把 `temperature` 锁到 `0`，大模型 API 也不保证跨请求逐字确定性输出。我们能严格冻结的是输入条件（考题、夹具、配置、价格表 hash、git SHA、模型版本与运行时环境），能完整留存的是执行事实（结构化事件流与 usage），而模型采样本身的随机波动只能靠第 22 章的多次重复与分布区间来度量。
+
+</ConceptNote>
 
 ### 跨 Attempt 的缓存命中与冷热偏差
 
@@ -1756,13 +1785,11 @@ test('timeout and operator abort are different statuses', async () => {
 - attempt 目录已经存在时，拒绝覆盖；中途失败时，至少留下 `attempt.json`。
 - metadata 包含 git SHA、精确 model、temperature、SDK / Node / OS、config hash、fixture hash 和 pricing hash。缺任何一项，这条记录就算不合格。
 
-运行：
+运行下面三组命令。这里定义的是本机应观察到的行为，不是本次前端迁移留下的实测通过记录：
 
-```bash
-npm test
-npm run typecheck
-npm run eval -- --config eval/configs/smoke.json
-```
+<RunPanel client:visible {...CHAPTER21_TEST_RUN} />
+<RunPanel client:visible {...CHAPTER21_TYPECHECK_RUN} />
+<RunPanel client:visible {...CHAPTER21_SMOKE_RUN} />
 
 真实验收按下面三步执行：
 
@@ -1772,8 +1799,24 @@ npm run eval -- --config eval/configs/smoke.json
 3. **注入极端超时与预算门限** —— 故意把某道题的 `timeoutMs` 调到 `1`、美元上限压到不足一次请求，确认 `timeout` 与 `budget_exceeded` 都被单独归类，没有混成 agent 自身的 `fail`。
 </Steps>
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CHAPTER21_TROUBLESHOOTING[0]} />
+<Troubleshooting {...CHAPTER21_TROUBLESHOOTING[1]} />
+<Troubleshooting {...CHAPTER21_TROUBLESHOOTING[2]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId="eval-harness" items={CHAPTER21_ACCEPTANCE} />
+
 本章只要把单次运行的证据链跑实即可——跑出红项不必急着改题或改代码，[下一章](/22-experiments)我们再在此基础上做受控的多轮对照实验。
 
+<RecapAndNext
+  gainedCapability="固定任务能在独立临时副本中直接驱动 runAgent，由三类确定性 oracle 判分，并把七种结局、审批、事件、用量与环境元数据归档供复核。"
+  unresolvedBoundary="单次 attempt 不能证明配置优劣；模型采样仍会波动，缓存冷热会扭曲成本，临时副本与环境白名单也不等于操作系统 sandbox。"
+  nextChapterId="22-experiments"
+  nextTitle="Chapter 22 · 多轮对照实验"
+>
 <ChapterMilestone
   added={[
     {
@@ -1816,3 +1859,4 @@ npm run eval -- --config eval/configs/smoke.json
   ]}
   summary="我们拥有了一把不依赖人工盯屏的确定性量尺：每次运行都在干净临时副本中重放，精确分离能力失败、超时、超预算与基础设施故障，并留存可逐项复核的完整档案。"
 />
+</RecapAndNext>

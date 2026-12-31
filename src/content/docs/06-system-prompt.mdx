@@ -3,7 +3,15 @@ title: '06 · 系统提示词与环境感知'
 description: '让 agent 在每次任务开始前读取 cwd、平台、Git 状态与项目指令，并增加一个有界的只读目录工具'
 ---
 
+import MissionTicket from '../../components/MissionTicket.astro'
+import Troubleshooting from '../../components/Troubleshooting.astro'
+import AcceptanceChecklist from '../../components/AcceptanceChecklist'
+import RecapAndNext from '../../components/RecapAndNext.astro'
+import { CORE_ROLLOUT } from '../../data/rolloutCore'
 import ChapterMilestone from '../../components/ChapterMilestone'
+
+
+<MissionTicket {...CORE_ROLLOUT['06-system-prompt'].mission} />
 
 第 05 章的 agent 已经能读写代码、跑测试，但它一启动就像被蒙着眼睛扔进了一个陌生目录：不知道当前在哪个路径、是什么操作系统、Git 工作区干不干净，也不知道这个仓库有什么编码约定，每次都得先浪费一两轮调 `bash` 去探路。
 
@@ -531,6 +539,15 @@ npm run typecheck
 
 然后删掉 `.git` 和 `CLAUDE.md`，再启动一次，确认 CLI 在非 Git 目录、无项目指令时依然能正常对话。
 
+## 常见失败与恢复路径
+
+<Troubleshooting {...CORE_ROLLOUT['06-system-prompt'].troubleshooting[0]} />
+<Troubleshooting {...CORE_ROLLOUT['06-system-prompt'].troubleshooting[1]} />
+
+## 读者验收
+
+<AcceptanceChecklist client:load chapterId={CORE_ROLLOUT['06-system-prompt'].mission.chapterId} items={CORE_ROLLOUT['06-system-prompt'].acceptance} />
+<RecapAndNext {...CORE_ROLLOUT['06-system-prompt'].recap}>
 <ChapterMilestone
   added={[
     {
@@ -561,3 +578,4 @@ npm run typecheck
   ]}
   summary="现在 agent 一启动就能直接感知当前目录、操作系统、Git 变更与项目级 CLAUDE.md 约定，并能用有界的 list_files 快速摸清目录结构。"
 />
+</RecapAndNext>

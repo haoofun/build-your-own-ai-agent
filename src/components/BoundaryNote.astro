@@ -1,0 +1,22 @@
+---
+interface Props {
+  severity: 'info' | 'warning' | 'critical'
+  title: string
+  mitigationRef?: string
+  mitigationLabel?: string
+  kind?: 'boundary' | 'safety'
+}
+const { severity, title, mitigationRef, mitigationLabel, kind = 'boundary' } = Astro.props
+const href = mitigationRef
+  ? mitigationRef.startsWith('trouble-') || mitigationRef.startsWith('step-') || mitigationRef.startsWith('run-')
+    ? `#${mitigationRef}`
+    : `/${mitigationRef}`
+  : undefined
+---
+
+<aside class={`ab-boundary${kind === 'safety' ? ' ab-boundary--safety' : ''}`} data-severity={severity}>
+  <p class="ab-boundary__label">{kind === 'safety' ? 'SAFETY' : 'BOUNDARY'} / {severity}</p>
+  <h3 class="ab-boundary__title">{title}</h3>
+  <div class="ab-boundary__body"><slot /></div>
+  {href && <p class="ab-boundary__mitigation"><strong>后续缓解 →</strong> <a href={href}>{mitigationLabel ?? mitigationRef}</a></p>}
+</aside>

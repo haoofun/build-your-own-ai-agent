@@ -1,0 +1,23 @@
+---
+interface Props {
+  chapterId: string
+  outcome: string
+  prerequisites: string[]
+  buildState: string
+}
+const { chapterId, outcome, prerequisites, buildState } = Astro.props
+---
+
+<section class="ab-mission" aria-labelledby={`mission-${chapterId}`}>
+  <div class="ab-mission__head">
+    <span>MISSION / {chapterId}</span>
+    <span>{buildState}</span>
+  </div>
+  <div class="ab-mission__body">
+    <div>
+      <h2 class="ab-mission__outcome" id={`mission-${chapterId}`}>{outcome}</h2>
+      <p class="ab-mission__meta"><strong>前置准备</strong> · {prerequisites.join(' · ')}</p>
+    </div>
+    <div class="ab-mission__stamp" aria-hidden="true">BUILD READY<small>可观察成果</small></div>
+  </div>
+</section>
